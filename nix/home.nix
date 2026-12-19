@@ -36,15 +36,18 @@ let
   };
 
   # config/state dirs bind-mounted read-write when the program is in the
-  # box's tool set (defaultPackages ++ packages). Matching is by exact
-  # package, not pname: pkgs.bash's pname is "bash-interactive", so a pname
-  # heuristic would never match it.
+  # box's tool set (defaultPackages ++ packages). Matching is by the pname
+  # of the reference package, not by identity or attr name: pkgs.bash's
+  # pname is "bash-interactive" (attr name would never match), and pinned
+  # revs from other nixpkgs instances share the pname but not the
+  # derivation (identity would never match them).
   implicitBinds =
     homeDirectory: box:
     lib.concatMap (prog: programBinds.${prog} homeDirectory) (
-      lib.filter (prog: lib.any (p: p == pkgs.${prog}) (config.bsb.defaultPackages ++ box.packages)) (
-        lib.attrNames programBinds
-      )
+      lib.filter (
+        prog:
+        lib.any (p: (p.pname or "") == pkgs.${prog}.pname) (config.bsb.defaultPackages ++ box.packages)
+      ) (lib.attrNames programBinds)
     );
 
   sharedEnvs = [

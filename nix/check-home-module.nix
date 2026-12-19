@@ -73,6 +73,18 @@ let
   resetPkgs =
     (evalWith { bsb.defaultPackages = lib.mkForce [ pkgs.hello ]; }).config.bsb.defaultPackages;
   pn = ps: map (p: p.pname or "") ps;
+  # simulates a pinned rev from another nixpkgs instance: same pname,
+  # different derivation (exact-identity matching would miss it)
+  foreignBeads = pkgs.beads.overrideAttrs (old: {
+    version = "0.0-foreign";
+  });
+  foreignSpec =
+    (evalWith {
+      bsb.boxes.foreign-box = {
+        packages = [ foreignBeads ];
+      };
+    }).config.bsb.boxes.foreign-box.spec;
+  hasBeadBind = lib.any (b: lib.hasSuffix "/.config/bd" b);
   results = {
     packageIsDerivation = ok.config.bsb.package ? outPath;
     podmanImplied = ok.config.services.podman.enable;
@@ -90,6 +102,8 @@ let
     noFishBindWhenAbsent = !hasFishBind plainSpec.mountsTry;
     bashBindsDefaultOn = hasBashBind plainSpec.mountsTry;
     implicitNotInRW = !hasFishBind spec.mountsRW && !hasBashBind plainSpec.mountsRW;
+    foreignPnameMatch = hasBeadBind foreignSpec.mountsTry;
+    foreignNotIdentity = foreignBeads != pkgs.beads;
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
@@ -114,6 +128,8 @@ let
     noFishBindWhenAbsent = true;
     bashBindsDefaultOn = true;
     implicitNotInRW = true;
+    foreignPnameMatch = true;
+    foreignNotIdentity = true;
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;
