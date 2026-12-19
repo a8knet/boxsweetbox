@@ -82,6 +82,9 @@ let
   # different derivation (exact-identity matching would miss it)
   foreignBeads = pkgs.beads.overrideAttrs (old: {
     version = "0.0-foreign";
+    # version bump is only a lever for a different derivation; the source
+    # is intentionally untouched
+    __intentionallyOverridingVersion = true;
   });
   foreignSpec =
     (evalWith {
