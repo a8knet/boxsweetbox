@@ -38,5 +38,6 @@ buildGoModule {
   meta = {
     description = "Podman sandbox launcher for agent CLIs";
     mainProgram = pname;
+    license = lib.licenses.mit;
   };
 }
