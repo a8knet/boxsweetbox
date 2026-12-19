@@ -1,0 +1,295 @@
+# Declarative home-manager frontend for bsb: bsb.boxes.<name> defines one
+# sandbox box. The module renders each enabled box's spec into a specs dir,
+# builds a single bsb binary with all of them embedded, and installs it.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  # one bin dir with the default tool set, prepended to PATH inside the box
+  # (sandboxPath in the spec); extra tools come from bsb.boxes.<name>.packages
+  defaultTools = with pkgs; [
+    bash
+    bzip2
+    coreutils
+    curl
+    dash
+    diffutils
+    file
+    findutils
+    gawk
+    gnugrep
+    gnutar
+    gzip
+    less
+    patch
+    procps
+    ripgrep
+    unzip
+    which
+    xz
+    zstd
+  ];
+
+  # nix state dirs of the user, always bind-mounted read-write
+  sharedBinds = homeDirectory: [
+    "${homeDirectory}/.cache/nix"
+    "${homeDirectory}/.local/share/nix"
+    "${homeDirectory}/.local/state/nix"
+  ];
+
+  # config/state dirs bind-mounted read-write when the program is among the
+  # box's packages (matched by pname)
+  programBinds = {
+    fish = homeDirectory: [
+      "${homeDirectory}/.config/fish"
+      "${homeDirectory}/.local/share/fish"
+      "${homeDirectory}/.cache/fish"
+    ];
+    bash = homeDirectory: [
+      "${homeDirectory}/.bashrc"
+      "${homeDirectory}/.bash_profile"
+      "${homeDirectory}/.config/bash"
+      "${homeDirectory}/.local/share/bash"
+    ];
+    mc = homeDirectory: [
+      "${homeDirectory}/.config/mc"
+      "${homeDirectory}/.local/share/mc"
+    ];
+    git = homeDirectory: [ "${homeDirectory}/.config/git" ];
+    beads = homeDirectory: [ "${homeDirectory}/.config/bd" ];
+  };
+
+  implicitBinds =
+    homeDirectory: box:
+    lib.concatMap (prog: programBinds.${prog} homeDirectory) (
+      lib.filter (prog: lib.any (p: (p.pname or "") == prog) box.packages) (lib.attrNames programBinds)
+    );
+
+  sharedEnvs = [
+    "PATH"
+    "HOME"
+    "USER"
+    "LOGNAME"
+    "TERM"
+    "COLORTERM"
+    "LANG"
+    "SHELL"
+    # passed explicitly via the envFile box option, see below
+    "APP_NAME"
+  ];
+
+  # renders the embedded spec of one box; all box-specific data lives here,
+  # the Go code is box-agnostic
+  mkSpec =
+    name: box:
+    let
+      # strings because they are only ever interpolated into nss lines
+      uid = toString config.bsb.uid;
+      gid = toString config.bsb.gid;
+      userName = config.home.username;
+      homeDirectory = config.home.homeDirectory;
+
+      sandboxTools = pkgs.buildEnv {
+        name = "bsb-${name}-tools";
+        paths = defaultTools ++ box.packages;
+      };
+
+      sandboxImage = pkgs.dockerTools.streamLayeredImage {
+        name = "bsb-${name}-container";
+        contents = [
+          pkgs.dockerTools.binSh
+          pkgs.dockerTools.usrBinEnv
+          pkgs.coreutils
+          pkgs.tzdata
+          pkgs.dockerTools.caCertificates
+          (pkgs.fakeNss.override {
+            extraPasswdLines = [
+              "${userName}:x:${uid}:${gid}:${name} container:${homeDirectory}:/bin/sh"
+            ];
+            extraGroupLines = [ "users:x:${gid}:${userName}" ];
+          })
+        ];
+        fakeRootCommands =
+          let
+            # fakeRootCommands below runs relative to the image root, not "/"
+            homeDir = lib.removePrefix "/" homeDirectory;
+          in
+          ''
+            mkdir -p tmp var/tmp run
+            # mountpoints for single-file ro binds, they must exist as files
+            touch etc/localtime etc/machine-id
+            chmod 1777 tmp var/tmp run
+            ln -s ../tmp var/tmp
+            ln -s ../run var/run
+            # $HOME skeleton owned by the baked user
+            mkdir -p \
+              "${homeDir}/.cache" \
+              "${homeDir}/.config" \
+              "${homeDir}/.local/share" \
+              "${homeDir}/.local/state"
+            chown -R "${uid}:${gid}" "${homeDir}"
+          '';
+      };
+    in
+    {
+      appName = name;
+      image = "localhost/bsb-${name}-container:${sandboxImage.imageTag}";
+      imageStream = "${sandboxImage}";
+      sleep = "${pkgs.coreutils}/bin/sleep";
+      # pid 1 of the sandbox; a bare sleep would leave it without a SIGTERM
+      # handler and every stop would run the stop timeout out into SIGKILL
+      init = "${pkgs.catatonit}/bin/catatonit";
+      sandboxPath = "${sandboxTools}/bin";
+      # source path of the pinned nixpkgs (the one this system was built with),
+      # used by --package to resolve bare attr names and by --dev-shell to
+      # override each project flake's nixpkgs input at launch time
+      nixpkgsPath = pkgs.path;
+      mountsRO = box.roBinds;
+      mountsRW = sharedBinds homeDirectory ++ implicitBinds homeDirectory box ++ box.binds;
+      mountsTry = box.tryBinds;
+      mountsTryRO = box.tryRoBinds;
+      envPass = sharedEnvs;
+      envPrefixes = box.envPrefixes;
+      # empty string: the Go side skips a missing env file
+      envFile = if box.envFile == null then "" else box.envFile;
+      containerFlags = [
+        "--userns=keep-id"
+        "--group-add"
+        "keep-groups"
+        "--network"
+        "pasta"
+        "--cap-drop=ALL"
+        "--security-opt"
+        "no-new-privileges"
+        "--pids-limit=4096"
+      ];
+      promptSuffix = "[${name}] ";
+    };
+
+  boxType = lib.types.submodule (
+    { name, config, ... }:
+    {
+      options = {
+        enable = lib.mkEnableOption "sandbox box ${name}" // {
+          default = true;
+        };
+        packages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [ ];
+          description = "Extra nixpkgs packages added to the box's sandbox PATH, e.g. beads.";
+        };
+        envPrefixes = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Environment variable glob patterns passed into the box, e.g. \"BSB_*\".";
+        };
+        envFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Env file whose KEY=VALUE entries are passed into the box; unset means none.";
+        };
+        binds = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Extra host directories bind-mounted read-write into the box. Config dirs of programs listed in packages are bound automatically.";
+        };
+        tryBinds = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Host directories bind-mounted read-write only when they exist.";
+        };
+        tryRoBinds = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Host directories bind-mounted read-only only when they exist, e.g. decrypted secrets.";
+        };
+        roBinds = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [
+            "/etc/machine-id"
+            "/etc/localtime"
+            "/etc/nix"
+            "/etc/static/nix"
+          ];
+          description = "Files/directories always bind-mounted read-only into the box.";
+        };
+        spec = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          readOnly = true;
+          description = "The rendered spec of this box, embedded into the bsb binary.";
+        };
+      };
+      config.spec = mkSpec name config;
+    }
+  );
+
+  enabledBoxes = lib.filterAttrs (_: box: box.enable) config.bsb.boxes;
+
+  # one specs dir with <name>.json per enabled box, injected into the package
+  # build; null keeps the committed example spec in the standalone flake build
+  specsDir =
+    if enabledBoxes == { } then
+      null
+    else
+      pkgs.linkFarm "bsb-specs" (
+        lib.mapAttrsToList (name: box: {
+          name = "${name}.json";
+          path = pkgs.writeText "bsb-${name}-spec.json" (builtins.toJSON box.spec);
+        }) enabledBoxes
+      );
+
+  bsbPackage = pkgs.callPackage ./package.nix { inherit specsDir; };
+in
+{
+  options.bsb = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Install the bsb sandbox launcher.";
+    };
+    uid = lib.mkOption {
+      type = lib.types.int;
+      # NixOS auto-assigns 1000 to the first normal user
+      default = 1000;
+      description = "UID baked into the box image's nss entry.";
+    };
+    gid = lib.mkOption {
+      type = lib.types.int;
+      # the `users` group is 100 on NixOS
+      default = 100;
+      description = "GID baked into the box image's nss entry.";
+    };
+    package = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      description = "The bsb binary with the specs of all enabled boxes embedded.";
+    };
+    boxes = lib.mkOption {
+      type = lib.types.attrsOf boxType;
+      default = { };
+      description = "Sandbox boxes keyed by box name; each enabled box is embedded into bsb.";
+    };
+  };
+
+  config = {
+    bsb.package = bsbPackage;
+
+    home.packages = lib.mkIf config.bsb.enable [ config.bsb.package ];
+
+    services.podman.enable = lib.mkIf (enabledBoxes != { }) true;
+
+    # the box name lands in container names and labels and is a CLI argument,
+    # so keep it podman/flag safe; "all" is reserved for the all-boxes commands
+    assertions = [
+      {
+        assertion = lib.all (name: name != "all" && builtins.match "^[a-z0-9][a-z0-9-]*$" name != null) (
+          lib.attrNames config.bsb.boxes
+        );
+        message = "bsb.boxes: box names must match ^[a-z0-9][a-z0-9-]*$ and must not be \"all\", got: ${lib.concatStringsSep ", " (lib.attrNames config.bsb.boxes)}";
+      }
+    ];
+  };
+}

@@ -1,0 +1,116 @@
+# Smoke-evaluates nix/home.nix without home-manager: stubs the HM options the
+# module touches, then checks enable/boxes/podman/assertion behavior. Fails
+# evaluation if any expectation mismatches.
+{ pkgs }:
+let
+  lib = pkgs.lib;
+  module = import ./home.nix;
+  stubs = {
+    options = {
+      home.packages = lib.mkOption {
+        type = lib.types.listOf lib.types.package;
+        default = [ ];
+      };
+      home.username = lib.mkOption {
+        type = lib.types.str;
+        default = "user";
+      };
+      home.homeDirectory = lib.mkOption {
+        type = lib.types.str;
+        default = "/home/user";
+      };
+      services.podman.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+      };
+      # declared by the NixOS/HM base modules in a real system
+      assertions = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              assertion = lib.mkOption { type = lib.types.bool; };
+              message = lib.mkOption { type = lib.types.str; };
+            };
+          }
+        );
+        default = [ ];
+      };
+    };
+  };
+  evalWith =
+    extra:
+    lib.evalModules {
+      modules = [
+        module
+        stubs
+        extra
+      ];
+      specialArgs = { inherit pkgs; };
+    };
+  ok = evalWith {
+    bsb.enable = true;
+    bsb.boxes.test-box = {
+      packages = [
+        pkgs.hello
+        pkgs.fish
+      ];
+      envPrefixes = [ "BSB_*" ];
+      envFile = "/run/secrets/box-env";
+    };
+    bsb.boxes.plain-box = { };
+  };
+  disabled = evalWith { };
+  badAssertions =
+    lib.all (a: a.assertion)
+      (evalWith { bsb.boxes."Bad_Name" = { }; }).config.assertions;
+  allBoxAssertions = lib.all (a: a.assertion) (evalWith { bsb.boxes.all = { }; }).config.assertions;
+  spec = ok.config.bsb.boxes.test-box.spec;
+  plainSpec = ok.config.bsb.boxes.plain-box.spec;
+  hasFishBind = lib.any (b: lib.hasSuffix "/.config/fish" b);
+  customUid = (evalWith { bsb.uid = 1001; }).config.bsb.uid;
+  results = {
+    packageIsDerivation = ok.config.bsb.package ? outPath;
+    podmanImplied = ok.config.services.podman.enable;
+    installedWhenEnabled = builtins.length ok.config.home.packages == 1;
+    notInstalledWhenDisabled = builtins.length disabled.config.home.packages == 0;
+    badBoxNameRejected = !badAssertions;
+    allBoxRejected = !allBoxAssertions;
+    specAppName = spec.appName;
+    specPrompt = spec.promptSuffix;
+    specHasNoLabel = !(spec ? label);
+    specEnvPrefixes = spec.envPrefixes;
+    specEnvFile = spec.envFile;
+    plainEnvFileEmpty = plainSpec.envFile == "";
+    fishBindImplicit = hasFishBind spec.mountsRW;
+    noFishBindWhenAbsent = !hasFishBind plainSpec.mountsRW;
+    defaultUid = ok.config.bsb.uid;
+    defaultGid = ok.config.bsb.gid;
+    uidOverride = customUid;
+  };
+  expected = {
+    packageIsDerivation = true;
+    podmanImplied = true;
+    installedWhenEnabled = true;
+    notInstalledWhenDisabled = true;
+    badBoxNameRejected = true;
+    allBoxRejected = true;
+    specAppName = "test-box";
+    specPrompt = "[test-box] ";
+    specHasNoLabel = true;
+    specEnvPrefixes = [ "BSB_*" ];
+    specEnvFile = "/run/secrets/box-env";
+    plainEnvFileEmpty = true;
+    fishBindImplicit = true;
+    noFishBindWhenAbsent = true;
+    defaultUid = 1000;
+    defaultGid = 100;
+    uidOverride = 1001;
+  };
+  mismatches = lib.filterAttrs (k: _: results.${k} != expected.${k}) expected;
+in
+if mismatches == { } then
+  pkgs.runCommand "bsb-home-module-smoke" { } ''
+    echo '${builtins.toJSON results}' > "$out"
+  ''
+else
+  throw "bsb home module smoke mismatches: ${builtins.toJSON mismatches}"

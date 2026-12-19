@@ -28,5 +28,11 @@
           ];
         };
       });
+
+      checks = forAllSystems (pkgs: {
+        home-module = pkgs.callPackage ./nix/check-home-module.nix { };
+      });
+
+      homeModules.default = import ./nix/home.nix;
     };
 }
