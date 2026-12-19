@@ -68,6 +68,10 @@ let
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
   hasFishBind = lib.any (b: lib.hasSuffix "/.config/fish" b);
   customUid = (evalWith { bsb.uid = 1001; }).config.bsb.uid;
+  addedPkgs = (evalWith { bsb.defaultPackages = [ pkgs.hello ]; }).config.bsb.defaultPackages;
+  resetPkgs =
+    (evalWith { bsb.defaultPackages = lib.mkForce [ pkgs.hello ]; }).config.bsb.defaultPackages;
+  pn = ps: map (p: p.pname or "") ps;
   results = {
     packageIsDerivation = ok.config.bsb.package ? outPath;
     podmanImplied = ok.config.services.podman.enable;
@@ -86,6 +90,9 @@ let
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
+    defaultHasCoreutils = lib.elem "coreutils" (pn ok.config.bsb.defaultPackages);
+    addKeepsDefaults = lib.elem "coreutils" (pn addedPkgs) && lib.elem "hello" (pn addedPkgs);
+    resetDropsDefaults = pn resetPkgs == [ "hello" ];
   };
   expected = {
     packageIsDerivation = true;
@@ -105,6 +112,9 @@ let
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;
+    defaultHasCoreutils = true;
+    addKeepsDefaults = true;
+    resetDropsDefaults = true;
   };
   mismatches = lib.filterAttrs (k: _: results.${k} != expected.${k}) expected;
 in

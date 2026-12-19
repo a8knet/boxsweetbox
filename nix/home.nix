@@ -8,31 +8,6 @@
   ...
 }:
 let
-  # one bin dir with the default tool set, prepended to PATH inside the box
-  # (sandboxPath in the spec); extra tools come from bsb.boxes.<name>.packages
-  defaultTools = with pkgs; [
-    bash
-    bzip2
-    coreutils
-    curl
-    dash
-    diffutils
-    file
-    findutils
-    gawk
-    gnugrep
-    gnutar
-    gzip
-    less
-    patch
-    procps
-    ripgrep
-    unzip
-    which
-    xz
-    zstd
-  ];
-
   # nix state dirs of the user, always bind-mounted read-write
   sharedBinds = homeDirectory: [
     "${homeDirectory}/.cache/nix"
@@ -94,7 +69,7 @@ let
 
       sandboxTools = pkgs.buildEnv {
         name = "bsb-${name}-tools";
-        paths = defaultTools ++ box.packages;
+        paths = config.bsb.defaultPackages ++ box.packages;
       };
 
       sandboxImage = pkgs.dockerTools.streamLayeredImage {
@@ -262,6 +237,16 @@ in
       default = 100;
       description = "GID baked into the box image's nss entry.";
     };
+    defaultPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = ''
+        Packages in every box's sandbox PATH, prepended to PATH inside the
+        box (sandboxPath in the spec). The module contributes the core tool
+        set as a normal definition: define this option to add more packages
+        (lists concatenate), or use lib.mkForce to reset the list.
+      '';
+    };
     package = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
@@ -276,6 +261,29 @@ in
 
   config = {
     bsb.package = bsbPackage;
+
+    bsb.defaultPackages = with pkgs; [
+      bash
+      bzip2
+      coreutils
+      curl
+      dash
+      diffutils
+      file
+      findutils
+      gawk
+      gnugrep
+      gnutar
+      gzip
+      less
+      patch
+      procps
+      ripgrep
+      unzip
+      which
+      xz
+      zstd
+    ];
 
     home.packages = lib.mkIf config.bsb.enable [ config.bsb.package ];
 
