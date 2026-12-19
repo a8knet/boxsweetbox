@@ -1,0 +1,342 @@
+package podman
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"bsb/internal/naming"
+	"bsb/internal/spec"
+)
+
+func exampleSpec(t *testing.T) spec.Spec {
+	t.Helper()
+	s, err := spec.Load("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestSimpleArgs(t *testing.T) {
+	s := exampleSpec(t)
+	cases := []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		{"prune", PruneArgs(), []string{"container", "prune", "-f", "--filter", "label=app=bsb"}},
+		{"image exists", ImageExistsArgs(s.Image), []string{"image", "exists", "localhost/bsb-example-container:latest"}},
+		{"load", LoadArgs(), []string{"load", "-q"}},
+		{"container exists", ContainerExistsArgs("bsb-example-x-1de05146"), []string{"container", "exists", "bsb-example-x-1de05146"}},
+		{"inspect", InspectRunningArgs("bsb-example-x-1de05146"), []string{"container", "inspect", "bsb-example-x-1de05146", "--format", "{{.State.Running}}"}},
+		{"rm", RemoveArgs("bsb-example-x-1de05146"), []string{"rm", "-f", "bsb-example-x-1de05146"}},
+		{"ls box", ListArgs("box=example", "{{.Names}}"), []string{"container", "ls", "-a", "--filter", "label=box=example", "--format", "{{.Names}}"}},
+		{"ls all", ListArgs(AppLabel, `{{.Label "box"}} {{.Names}}`), []string{"container", "ls", "-a", "--filter", "label=app=bsb", "--format", `{{.Label "box"}} {{.Names}}`}},
+	}
+	for _, c := range cases {
+		if !slices.Equal(c.got, c.want) {
+			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestRunArgsGolden(t *testing.T) {
+	s := exampleSpec(t)
+	envs := []string{"PATH", "HOME", "OPENCODE_TOKEN=abc"}
+	mounts := []string{"/etc/nix:/etc/nix:ro", "/home/u/proj:/home/u/proj:rw"}
+	got := RunArgs(s, "example", "bsb-example-myproj-1de05146", "/home/u/proj", envs, mounts, "1000")
+	want := []string{
+		"run", "-d", "--pull=never",
+		"--name", "bsb-example-myproj-1de05146",
+		"--label", "app=bsb",
+		"--label", "box=example",
+		"--init", "--init-path", "/nix/store/00000000000000000000000000000000-catatonit/bin/catatonit",
+		"--userns=keep-id", "--group-add", "keep-groups", "--network", "pasta",
+		"--cap-drop=ALL", "--security-opt", "no-new-privileges", "--pids-limit=4096",
+		"-e", "XDG_RUNTIME_DIR=/run/user/1000",
+		"-e", "SHELL_PROMPT_SUFFIX=[example] ",
+		"-v", "/nix:/nix:ro",
+		"-e", "PATH", "-e", "HOME", "-e", "OPENCODE_TOKEN=abc",
+		"-v", "/etc/nix:/etc/nix:ro", "-v", "/home/u/proj:/home/u/proj:rw",
+		"-w", "/home/u/proj",
+		"localhost/bsb-example-container:latest",
+		"/nix/store/00000000000000000000000000000000-coreutils/bin/sleep",
+		"infinity",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("RunArgs =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestExecArgsGolden(t *testing.T) {
+	got := ExecArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb")
+	want := []string{"exec", "-i", "-t", "-w", "/home/u/proj", "bsb-example-myproj-1de05146",
+		"/nix/store/abc-bsb/bin/bsb", "--inner"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ExecArgs(tty) = %q, want %q", got, want)
+	}
+	got = ExecArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self")
+	want = []string{"exec", "-i", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "--inner"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ExecArgs(no tty) = %q, want %q", got, want)
+	}
+}
+
+func TestMountsGolden(t *testing.T) {
+	dir := t.TempDir()
+	ro := filepath.Join(dir, "ro")
+	rw := filepath.Join(dir, "rw-new")
+	tryHit := filepath.Join(dir, "try-hit")
+	tryMiss := filepath.Join(dir, "try-miss")
+	tryROHit := filepath.Join(dir, "try-ro-hit")
+	tryROMiss := filepath.Join(dir, "try-ro-miss")
+	for _, d := range []string{ro, tryHit, tryROHit} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mounts, err := Mounts([]string{ro}, []string{rw}, []string{tryHit, tryMiss}, []string{tryROHit, tryROMiss}, []string{ro, ""}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		naming.Realpath(ro) + ":" + ro + ":ro",
+		naming.Realpath(rw) + ":" + rw + ":rw",
+		naming.Realpath(tryHit) + ":" + tryHit + ":rw",
+		naming.Realpath(tryROHit) + ":" + tryROHit + ":ro",
+		naming.Realpath(ro) + ":" + ro + ":rw",
+		"::rw", // empty project entry: failed realpath stays empty
+	}
+	if !slices.Equal(mounts, want) {
+		t.Errorf("Mounts = %q, want %q", mounts, want)
+	}
+	if _, err := os.Stat(rw); err != nil {
+		t.Errorf("rw bind was not created: %v", err)
+	}
+}
+
+func TestMountsPairedDst(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	srcNew := filepath.Join(dir, "src-new")
+	dstNew := filepath.Join(dir, "dst-new")
+	srcMiss := filepath.Join(dir, "src-miss")
+	dstMiss := filepath.Join(dir, "dst-miss")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mounts, err := Mounts(
+		[]string{src + ":" + dst},
+		[]string{srcNew + ":" + dstNew},
+		[]string{src + ":" + dst, srcMiss + ":" + dstMiss},
+		nil,
+		nil,
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		naming.Realpath(src) + ":" + dst + ":ro",
+		naming.Realpath(srcNew) + ":" + dstNew + ":rw",
+		naming.Realpath(src) + ":" + dst + ":rw",
+	}
+	if !slices.Equal(mounts, want) {
+		t.Errorf("Mounts = %q, want %q", mounts, want)
+	}
+	if _, err := os.Stat(srcNew); err != nil {
+		t.Errorf("rw paired source was not created: %v", err)
+	}
+}
+
+func TestExtraROMounts(t *testing.T) {
+	dir := t.TempDir()
+	hit := filepath.Join(dir, "hit")
+	miss := filepath.Join(dir, "miss")
+	if err := os.Mkdir(hit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ExtraROMounts([]string{hit, miss, ""})
+	want := []string{naming.Realpath(hit) + ":" + hit + ":ro"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ExtraROMounts = %q, want %q", got, want)
+	}
+}
+
+func TestValidateUnsafeBinds(t *testing.T) {
+	dir := t.TempDir()
+	hit := filepath.Join(dir, "hit")
+	if err := os.Mkdir(hit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ValidateUnsafeBinds([]string{hit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{naming.Realpath(hit)}; !slices.Equal(got, want) {
+		t.Errorf("ValidateUnsafeBinds = %q, want %q", got, want)
+	}
+	if _, err := ValidateUnsafeBinds([]string{filepath.Join(dir, "miss")}); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("missing dir err = %v, want ErrUsage", err)
+	}
+	// "/" is refused unconditionally, flag or not
+	if _, err := ValidateUnsafeBinds([]string{"/"}); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("/ err = %v, want ErrUsage", err)
+	}
+}
+
+func TestCheckBlockedProjects(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(home, ".config")
+	proj := filepath.Join(home, "proj")
+	for _, d := range []string{xdg, proj} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	homeReal := naming.Realpath(home)
+	xdgReal := naming.Realpath(xdg)
+	projReal := naming.Realpath(proj)
+
+	if err := CheckBlockedProjects([]string{projReal}, nil, home, ""); err != nil {
+		t.Errorf("normal project blocked: %v", err)
+	}
+	if err := CheckBlockedProjects([]string{homeReal}, nil, home, ""); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("home as project err = %v, want ErrUsage", err)
+	}
+	if err := CheckBlockedProjects([]string{homeReal}, []string{homeReal}, home, ""); err != nil {
+		t.Errorf("home with --unsafe-bind blocked: %v", err)
+	}
+	if err := CheckBlockedProjects([]string{xdgReal}, nil, home, xdg); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("explicit xdg err = %v, want ErrUsage", err)
+	}
+	if err := CheckBlockedProjects([]string{xdgReal}, nil, home, ""); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("default xdg err = %v, want ErrUsage", err)
+	}
+	if err := CheckBlockedProjects([]string{"/"}, nil, home, ""); !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("/ as project err = %v, want ErrUsage", err)
+	}
+}
+
+func TestUnsafeMounts(t *testing.T) {
+	dir := t.TempDir()
+	hit := filepath.Join(dir, "hit")
+	if err := os.Mkdir(hit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := UnsafeMounts([]string{hit, filepath.Join(dir, "miss"), ""})
+	want := []string{naming.Realpath(hit) + ":" + hit + ":rw"}
+	if !slices.Equal(got, want) {
+		t.Errorf("UnsafeMounts = %q, want %q", got, want)
+	}
+}
+
+func TestEnvArgsGolden(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "env")
+	content := "# comment\n\nexport OPENCODE_TOKEN=\"abc 123\"\nPLAIN=simple\nQUOTED='single'\nNOVALUE=\nnot-a-pair\n"
+	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := spec.Spec{
+		EnvPass:     []string{"PATH", "HOME"},
+		EnvPrefixes: []string{"OPENCODE_*"},
+		EnvFile:     envFile,
+	}
+	environ := []string{"PATH=/usr/bin", "HOME=/home/u", "OPENCODE_B=2", "OPENCODE_A=1", "OTHER=x"}
+	got, err := EnvArgs(s, environ, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"PATH", "HOME",
+		"OPENCODE_A=1", "OPENCODE_B=2",
+		"OPENCODE_TOKEN=abc 123", "PLAIN=simple", "QUOTED=single", "NOVALUE=",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("EnvArgs = %q, want %q", got, want)
+	}
+}
+
+func TestEnvArgsSandboxPathPrependsPATH(t *testing.T) {
+	s := spec.Spec{
+		AppName:     "opencode",
+		SandboxPath: "/nix/store/abc-tools/bin",
+		EnvPass:     []string{"PATH", "HOME", "APP_NAME"},
+	}
+	environ := []string{"PATH=/usr/bin:/bin", "HOME=/home/u"}
+	got, err := EnvArgs(s, environ, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"PATH=/nix/store/abc-tools/bin:/usr/bin:/bin", "HOME", "APP_NAME=opencode"}
+	if !slices.Equal(got, want) {
+		t.Errorf("EnvArgs = %q, want %q", got, want)
+	}
+}
+
+func TestEnvArgsExtraPath(t *testing.T) {
+	s := spec.Spec{
+		SandboxPath: "/nix/store/abc-tools/bin",
+		EnvPass:     []string{"PATH"},
+	}
+	got, err := EnvArgs(s, []string{"PATH=/usr/bin"}, []string{"/nix/store/def-jq/bin", "/nix/store/ghi-ripgrep/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"PATH=/nix/store/abc-tools/bin:/nix/store/def-jq/bin:/nix/store/ghi-ripgrep/bin:/usr/bin"}
+	if !slices.Equal(got, want) {
+		t.Errorf("EnvArgs = %q, want %q", got, want)
+	}
+}
+
+func TestEnvArgsMissingFile(t *testing.T) {
+	s := spec.Spec{EnvPass: []string{"PATH"}, EnvFile: filepath.Join(t.TempDir(), "absent")}
+	got, err := EnvArgs(s, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"PATH"}) {
+		t.Errorf("EnvArgs = %q, want just the pass-through", got)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"--pull=never", "--pull=never"},
+		{"/nix/store/abc/bin/x", "/nix/store/abc/bin/x"},
+		{"a=b:c,d.e/f", "a=b:c,d.e/f"},
+		{"", `''`},
+		{"[test] ", `'[test] '`},
+		{"two words", `'two words'`},
+		{"it's", `'it'\''s'`},
+		{"line\nbreak", "'line\nbreak'"}, // single quotes keep the literal newline
+		{"üñí", `'üñí'`},
+	}
+	for _, c := range cases {
+		if got := shellQuote(c.in); got != c.want {
+			t.Errorf("shellQuote(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPrintArgs(t *testing.T) {
+	var buf bytes.Buffer
+	PrintArgs(&buf, []string{"run", "-d", "--name", "x"})
+	if buf.String() != "podman run -d --name x\n" {
+		t.Errorf("PrintArgs wrote %q", buf.String())
+	}
+	buf.Reset()
+	PrintArgs(&buf, []string{"run", "-e", "SHELL_PROMPT_SUFFIX=[test] ", "-e", "Q='a'"})
+	want := "podman run -e 'SHELL_PROMPT_SUFFIX=[test] ' -e 'Q='\\''a'\\'''\n"
+	if buf.String() != want {
+		t.Errorf("PrintArgs quoting = %q, want %q", buf.String(), want)
+	}
+}

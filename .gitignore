@@ -1,0 +1,4 @@
+/result
+/bsb
+*.test
+.direnv/

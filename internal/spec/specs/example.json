@@ -1,0 +1,48 @@
+{
+  "appName": "example",
+  "image": "localhost/bsb-example-container:latest",
+  "imageStream": "/nix/store/00000000000000000000000000000000-bsb-example-image",
+  "sleep": "/nix/store/00000000000000000000000000000000-coreutils/bin/sleep",
+  "init": "/nix/store/00000000000000000000000000000000-catatonit/bin/catatonit",
+  "sandboxPath": "/nix/store/00000000000000000000000000000000-sandbox-tools/bin",
+  "nixpkgsPath": "/nix/store/00000000000000000000000000000000-nixpkgs-source",
+  "mountsRO": [
+    "/etc/machine-id",
+    "/etc/localtime",
+    "/etc/nix",
+    "/etc/static/nix"
+  ],
+  "mountsRW": [
+  ],
+  "mountsTry": [
+  ],
+  "mountsTryRO": [
+  ],
+  "envPass": [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "SHELL",
+    "APP_NAME"
+  ],
+  "envPrefixes": [
+    "BSB_*"
+  ],
+  "envFile": "",
+  "containerFlags": [
+    "--userns=keep-id",
+    "--group-add",
+    "keep-groups",
+    "--network",
+    "pasta",
+    "--cap-drop=ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit=4096"
+  ],
+  "promptSuffix": "[example] "
+}
