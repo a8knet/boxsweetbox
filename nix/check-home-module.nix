@@ -86,9 +86,10 @@ let
     specEnvPrefixes = spec.envPrefixes;
     specEnvFile = spec.envFile;
     plainEnvFileEmpty = plainSpec.envFile == "";
-    fishBindImplicit = hasFishBind spec.mountsRW;
-    noFishBindWhenAbsent = !hasFishBind plainSpec.mountsRW;
-    bashBindsDefaultOn = hasBashBind plainSpec.mountsRW;
+    fishBindImplicit = hasFishBind spec.mountsTry;
+    noFishBindWhenAbsent = !hasFishBind plainSpec.mountsTry;
+    bashBindsDefaultOn = hasBashBind plainSpec.mountsTry;
+    implicitNotInRW = !hasFishBind spec.mountsRW && !hasBashBind plainSpec.mountsRW;
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
@@ -112,6 +113,7 @@ let
     fishBindImplicit = true;
     noFishBindWhenAbsent = true;
     bashBindsDefaultOn = true;
+    implicitNotInRW = true;
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;

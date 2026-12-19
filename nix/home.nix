@@ -127,8 +127,10 @@ let
       # override each project flake's nixpkgs input at launch time
       nixpkgsPath = pkgs.path;
       mountsRO = box.roBinds;
-      mountsRW = sharedBinds homeDirectory ++ implicitBinds homeDirectory box ++ box.binds;
-      mountsTry = box.tryBinds;
+      mountsRW = sharedBinds homeDirectory ++ box.binds;
+      # implicit program binds use try semantics: mounted only when they
+      # exist on the host, never created (mountsRW sources would be mkdir'd)
+      mountsTry = implicitBinds homeDirectory box ++ box.tryBinds;
       mountsTryRO = box.tryRoBinds;
       envPass = sharedEnvs;
       envPrefixes = box.envPrefixes;
