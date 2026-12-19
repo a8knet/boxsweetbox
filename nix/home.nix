@@ -296,7 +296,13 @@ in
 
     home.packages = lib.mkIf config.bsb.enable [ config.bsb.package ];
 
-    services.podman.enable = lib.mkIf (enabledBoxes != { }) true;
+    services.podman.enable = lib.mkIf (config.bsb.enable && enabledBoxes != { }) true;
+
+    warnings = lib.optional (enabledBoxes != { } && !config.bsb.enable) ''
+      bsb.boxes are defined but bsb.enable is false: no bsb binary will be
+      installed and podman will not be enabled. Set bsb.enable = true to
+      install bsb with the configured boxes.
+    '';
 
     # the box name lands in container names and labels and is a CLI argument,
     # so keep it podman/flag safe; "all" is reserved for the all-boxes commands

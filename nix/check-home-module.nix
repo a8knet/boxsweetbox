@@ -35,6 +35,10 @@ let
         );
         default = [ ];
       };
+      warnings = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+      };
     };
   };
   evalWith =
@@ -60,6 +64,7 @@ let
     bsb.boxes.plain-box = { };
   };
   disabled = evalWith { };
+  boxesButDisabled = evalWith { bsb.boxes.test-box = { }; };
   badAssertions =
     lib.all (a: a.assertion)
       (evalWith { bsb.boxes."Bad_Name" = { }; }).config.assertions;
@@ -90,6 +95,10 @@ let
     podmanImplied = ok.config.services.podman.enable;
     installedWhenEnabled = builtins.length ok.config.home.packages == 1;
     notInstalledWhenDisabled = builtins.length disabled.config.home.packages == 0;
+    notInstalledWhenBoxesButDisabled = builtins.length boxesButDisabled.config.home.packages == 0;
+    podmanNotImpliedWhenDisabled = !boxesButDisabled.config.services.podman.enable;
+    warnsWhenBoxesButDisabled = builtins.length boxesButDisabled.config.warnings > 0;
+    noWarningWhenNoBoxes = builtins.length disabled.config.warnings == 0;
     badBoxNameRejected = !badAssertions;
     allBoxRejected = !allBoxAssertions;
     specAppName = spec.appName;
@@ -116,6 +125,10 @@ let
     podmanImplied = true;
     installedWhenEnabled = true;
     notInstalledWhenDisabled = true;
+    notInstalledWhenBoxesButDisabled = true;
+    podmanNotImpliedWhenDisabled = true;
+    warnsWhenBoxesButDisabled = true;
+    noWarningWhenNoBoxes = true;
     badBoxNameRejected = true;
     allBoxRejected = true;
     specAppName = "test-box";
