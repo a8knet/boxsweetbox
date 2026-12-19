@@ -15,8 +15,6 @@ let
     "${homeDirectory}/.local/state/nix"
   ];
 
-  # config/state dirs bind-mounted read-write when the program is among the
-  # box's packages (matched by pname)
   programBinds = {
     fish = homeDirectory: [
       "${homeDirectory}/.config/fish"
@@ -37,10 +35,16 @@ let
     beads = homeDirectory: [ "${homeDirectory}/.config/bd" ];
   };
 
+  # config/state dirs bind-mounted read-write when the program is in the
+  # box's tool set (defaultPackages ++ packages). Matching is by exact
+  # package, not pname: pkgs.bash's pname is "bash-interactive", so a pname
+  # heuristic would never match it.
   implicitBinds =
     homeDirectory: box:
     lib.concatMap (prog: programBinds.${prog} homeDirectory) (
-      lib.filter (prog: lib.any (p: (p.pname or "") == prog) box.packages) (lib.attrNames programBinds)
+      lib.filter (prog: lib.any (p: p == pkgs.${prog}) (config.bsb.defaultPackages ++ box.packages)) (
+        lib.attrNames programBinds
+      )
     );
 
   sharedEnvs = [

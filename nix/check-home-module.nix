@@ -67,6 +67,7 @@ let
   spec = ok.config.bsb.boxes.test-box.spec;
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
   hasFishBind = lib.any (b: lib.hasSuffix "/.config/fish" b);
+  hasBashBind = lib.any (b: lib.hasSuffix "/.bashrc" b);
   customUid = (evalWith { bsb.uid = 1001; }).config.bsb.uid;
   addedPkgs = (evalWith { bsb.defaultPackages = [ pkgs.hello ]; }).config.bsb.defaultPackages;
   resetPkgs =
@@ -87,6 +88,7 @@ let
     plainEnvFileEmpty = plainSpec.envFile == "";
     fishBindImplicit = hasFishBind spec.mountsRW;
     noFishBindWhenAbsent = !hasFishBind plainSpec.mountsRW;
+    bashBindsDefaultOn = hasBashBind plainSpec.mountsRW;
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
@@ -109,6 +111,7 @@ let
     plainEnvFileEmpty = true;
     fishBindImplicit = true;
     noFishBindWhenAbsent = true;
+    bashBindsDefaultOn = true;
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;
