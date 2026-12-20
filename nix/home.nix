@@ -294,7 +294,7 @@ in
       zstd
     ];
 
-    home.packages = lib.mkIf config.bsb.enable [ config.bsb.package ];
+    home.packages = lib.mkIf (config.bsb.enable && enabledBoxes != { }) [ config.bsb.package ];
 
     services.podman.enable = lib.mkIf (config.bsb.enable && enabledBoxes != { }) true;
 

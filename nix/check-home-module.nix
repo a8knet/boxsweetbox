@@ -64,6 +64,7 @@ let
     bsb.boxes.plain-box = { };
   };
   disabled = evalWith { };
+  enabledNoBoxes = evalWith { bsb.enable = true; };
   boxesButDisabled = evalWith { bsb.boxes.test-box = { }; };
   badAssertions =
     lib.all (a: a.assertion)
@@ -102,6 +103,9 @@ let
     podmanNotImpliedWhenDisabled = !boxesButDisabled.config.services.podman.enable;
     warnsWhenBoxesButDisabled = builtins.length boxesButDisabled.config.warnings > 0;
     noWarningWhenNoBoxes = builtins.length disabled.config.warnings == 0;
+    notInstalledWhenEnabledNoBoxes = builtins.length enabledNoBoxes.config.home.packages == 0;
+    podmanNotImpliedWhenEnabledNoBoxes = !enabledNoBoxes.config.services.podman.enable;
+    silentWhenEnabledNoBoxes = builtins.length enabledNoBoxes.config.warnings == 0;
     badBoxNameRejected = !badAssertions;
     allBoxRejected = !allBoxAssertions;
     specAppName = spec.appName;
@@ -132,6 +136,9 @@ let
     podmanNotImpliedWhenDisabled = true;
     warnsWhenBoxesButDisabled = true;
     noWarningWhenNoBoxes = true;
+    notInstalledWhenEnabledNoBoxes = true;
+    podmanNotImpliedWhenEnabledNoBoxes = true;
+    silentWhenEnabledNoBoxes = true;
     badBoxNameRejected = true;
     allBoxRejected = true;
     specAppName = "test-box";
