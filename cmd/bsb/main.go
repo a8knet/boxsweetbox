@@ -1,21 +1,30 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+
+	"charm.land/fang/v2"
+	"github.com/spf13/cobra"
 )
 
 // prog is the binary name, used as the command tree root and in diagnostics.
 const prog = "bsb"
+
+// version is printed by --version. Dev builds show "dev"; the nix package
+// injects its own version via -ldflags -X.
+var version = "dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
 // exitError carries a process exit code through RunE: the failing command
-// already reported itself (e.g. podman printed its own error), so run does
-// not print it again.
+// already reported itself (e.g. podman printed its own error), so neither
+// run nor the error handler prints it again.
 type exitError struct{ code int }
 
 func (e exitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
@@ -28,20 +37,35 @@ func exitCodeErr(code int) error {
 	return exitError{code}
 }
 
-// run builds the command tree, executes it and maps the outcome to a process
-// exit code: 0 success, 1 runtime error, 2 usage error; exitError codes
-// (podman failures) pass through.
+// execute runs the command tree through fang: styled, width-capped help
+// and errors with color profile detection, plus --version. Completions
+// stay cobra's built-in command (fang's default keeps it), which
+// nix/package.nix postInstall invokes at build time.
+func execute(root *cobra.Command) error {
+	return fang.Execute(context.Background(), root,
+		fang.WithVersion(version),
+		fang.WithErrorHandler(errorHandler),
+	)
+}
+
+// errorHandler lets fang print errors, except exitError: those commands
+// already reported themselves.
+func errorHandler(w io.Writer, styles fang.Styles, err error) {
+	var ee exitError
+	if errors.As(err, &ee) {
+		return
+	}
+	fang.DefaultErrorHandler(w, styles, err)
+}
+
+// run builds the command tree, executes it and maps the outcome to a
+// process exit code: 0 success, 1 runtime error, 2 usage error; exitError
+// codes (podman failures) pass through. Errors are printed by fang's
+// error handler.
 func run(args []string) int {
 	root := newRootCmd()
 	root.SetArgs(args)
-	err := root.Execute()
-	if err != nil {
-		var ee exitError
-		if !errors.As(err, &ee) {
-			fmt.Fprintln(os.Stderr, prog+":", err)
-		}
-	}
-	return exitCode(err)
+	return exitCode(execute(root))
 }
 
 // exitCode maps an execution error to a process exit code.

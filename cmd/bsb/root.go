@@ -16,8 +16,9 @@ import (
 var errUsage = errors.New("usage error")
 
 // unsafeBindUsage is the --unsafe-bind flag help, shared by the subcommands
-// that accept the flag.
-const unsafeBindUsage = "bind a host directory read-write into the sandbox explicitly (repeatable); required to mount blocked dirs like $HOME or $XDG_CONFIG_HOME as project args"
+// that accept the flag. Kept to one line: fang does not wrap flag
+// descriptions, the blocklist details live in the start Long text.
+const unsafeBindUsage = "bind a host directory read-write, bypassing the blocklist"
 
 // usageError marks err as a usage error while keeping its message unchanged.
 type usageError struct{ err error }
@@ -62,11 +63,13 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 	root.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "print the podman commands that would run, one per line, and exit")
-	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "print each podman command before running it and its exit code after (ignored with --dry-run)")
+	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "print each podman command and exit code (ignored with --dry-run)")
 	root.Flags().BoolVar(&innerMode, "inner", false, "in-container entry point (internal)")
 	_ = root.Flags().MarkHidden("inner")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		return usageError{fmt.Errorf("unknown option %s", optionName(err))}
+		// keep pflag's message ("unknown flag: ..."): fang recognizes the
+		// prefix as a usage error and suggests --help
+		return usageError{err}
 	})
 
 	for _, box := range spec.Boxes() {
@@ -78,12 +81,13 @@ func newRootCmd() *cobra.Command {
 
 // rootArgs rejects leftover positional args on the root: command traversal
 // consumes the box name and the subcommand, so anything left is an unknown
-// box.
+// box. The message starts with "unknown command" so fang recognizes it as
+// a usage error and suggests --help.
 func rootArgs(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return nil
 	}
-	return usageError{fmt.Errorf("unknown box %q (known boxes: %s, or \"all\")", args[0], strings.Join(spec.Boxes(), ", "))}
+	return usageError{fmt.Errorf("unknown command %q for %q (known boxes: %s, or \"all\")", args[0], cmd.CommandPath(), strings.Join(spec.Boxes(), ", "))}
 }
 
 // newBoxCmd builds the group of one embedded box: the group itself (help, or
@@ -126,7 +130,10 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 		Use:   "start [dir...]",
 		Short: "Create (if needed) and start the box container, without attaching",
 		Long: "Create (if needed) and start the box container for the given project dirs, without attaching. " +
-			"The container name is derived from the dirs, so the same dir set always lands in the same container.",
+			"The container name is derived from the dirs, so the same dir set always lands in the same container. " +
+			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
+			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
+			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := loadSpec(box)
@@ -136,9 +143,9 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 			return exitCodeErr(runStart(prog, box, s, args, roBinds, unsafeBinds, packages, *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
-	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only into the sandbox (repeatable, skipped when missing on the host)")
+	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only (repeatable)")
 	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
-	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable; NAME is a top-level attr of the pinned nixpkgs, resolved on the host with nix build)")
+	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable)")
 	return cmd
 }
 
@@ -251,13 +258,4 @@ func loadSpec(box string) (spec.Spec, error) {
 // here to reach them.
 func exportAppName(s spec.Spec) {
 	os.Setenv("APP_NAME", s.AppName)
-}
-
-// optionName extracts the flag name from a pflag parse error for the
-// "unknown option" diagnostic.
-func optionName(err error) string {
-	if name, ok := strings.CutPrefix(err.Error(), "unknown flag: "); ok {
-		return name
-	}
-	return err.Error()
 }

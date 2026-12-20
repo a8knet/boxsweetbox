@@ -8,6 +8,15 @@ import (
 	"bsb/internal/spec"
 )
 
+// TestMain pins fang's render width (read once per process from this env)
+// so help output tests are deterministic, and disables color so output
+// comparisons see plain text.
+func TestMain(m *testing.M) {
+	os.Setenv("__FANG_TEST_WIDTH", "100")
+	os.Setenv("NO_COLOR", "1")
+	os.Exit(m.Run())
+}
+
 // Helpers podman spawns inherit the podman process env, not the container
 // -e env, so APP_NAME must be in the launcher's own env to reach them.
 func TestExportAppName(t *testing.T) {

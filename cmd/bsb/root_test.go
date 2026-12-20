@@ -12,9 +12,9 @@ import (
 	"bsb/internal/spec"
 )
 
-// execRoot builds a fresh command tree and executes it with args, capturing
-// everything the tree writes. A fresh tree per call: cobra accumulates flag
-// state across Execute calls on the same instance.
+// execRoot builds a fresh command tree and executes it through fang with
+// args, capturing everything the tree writes. A fresh tree per call: cobra
+// accumulates flag state across Execute calls on the same instance.
 func execRoot(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	root := newRootCmd()
@@ -22,7 +22,7 @@ func execRoot(t *testing.T, args ...string) (string, error) {
 	root.SetOut(buf)
 	root.SetErr(buf)
 	root.SetArgs(args)
-	err := root.Execute()
+	err := execute(root)
 	return buf.String(), err
 }
 
@@ -119,6 +119,18 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// assertLineWidth fails if any output line exceeds max columns. fang wraps
+// Long and error text at its render width (pinned to 100 by TestMain) but
+// never wraps flag descriptions, so this pins the flag help texts too.
+func assertLineWidth(t *testing.T, out string, max int) {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if n := len([]rune(line)); n > max {
+			t.Errorf("line exceeds %d columns (%d): %q", max, n, line)
+		}
+	}
+}
+
 func TestHelp(t *testing.T) {
 	box := testBox(t)
 
@@ -132,6 +144,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("root help missing %q", b)
 		}
 	}
+	assertLineWidth(t, out, 100)
 
 	// the box group prints help listing its subcommands
 	out, err = execRoot(t, box)
@@ -143,6 +156,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("box %s help missing %q", box, sub)
 		}
 	}
+	assertLineWidth(t, out, 100)
 
 	// subcommand help is specific: its own usage line, no sibling commands
 	out, err = execRoot(t, box, "exec", "--help")
@@ -156,6 +170,24 @@ func TestHelp(t *testing.T) {
 		if strings.Contains(out, unwanted) {
 			t.Errorf("exec help leaks sibling command text %q:\n%s", unwanted, out)
 		}
+	}
+	assertLineWidth(t, out, 100)
+
+	// start help carries the most flags and the longest Long text
+	out, err = execRoot(t, box, "start", "--help")
+	if err != nil {
+		t.Fatalf("bsb %s start --help: %v", box, err)
+	}
+	assertLineWidth(t, out, 100)
+}
+
+func TestVersion(t *testing.T) {
+	out, err := execRoot(t, "--version")
+	if err != nil {
+		t.Fatalf("bsb --version: %v", err)
+	}
+	if !strings.Contains(out, prog+" version "+version) {
+		t.Errorf("version output = %q, want it to contain %q", out, prog+" version "+version)
 	}
 }
 
