@@ -29,9 +29,7 @@
         };
       });
 
-      checks = forAllSystems (pkgs: {
-        home-module = pkgs.callPackage ./nix/check-home-module.nix { };
-      });
+      checks = forAllSystems (pkgs: import ./nix/checks { inherit pkgs; });
 
       homeModules.default = import ./nix/home.nix;
     };

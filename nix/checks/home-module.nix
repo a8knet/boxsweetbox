@@ -4,7 +4,7 @@
 { pkgs }:
 let
   lib = pkgs.lib;
-  module = import ./home.nix;
+  module = import ../home.nix;
   stubs = {
     options = {
       home.packages = lib.mkOption {
