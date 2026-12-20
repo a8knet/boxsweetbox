@@ -1,0 +1,263 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"bsb/internal/inner"
+	"bsb/internal/spec"
+)
+
+// errUsage marks command-line usage errors; they exit with code 2.
+var errUsage = errors.New("usage error")
+
+// unsafeBindUsage is the --unsafe-bind flag help, shared by the subcommands
+// that accept the flag.
+const unsafeBindUsage = "bind a host directory read-write into the sandbox explicitly (repeatable); required to mount blocked dirs like $HOME or $XDG_CONFIG_HOME as project args"
+
+// usageError marks err as a usage error while keeping its message unchanged.
+type usageError struct{ err error }
+
+func (e usageError) Error() string        { return e.err.Error() }
+func (e usageError) Unwrap() error        { return e.err }
+func (e usageError) Is(target error) bool { return target == errUsage }
+
+// usageArgs wraps a positional-args validator so its failures are usage
+// errors (exit code 2) instead of generic runtime errors.
+func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := v(cmd, args); err != nil {
+			return usageError{err}
+		}
+		return nil
+	}
+}
+
+// newRootCmd builds the whole command tree: the root, one group per embedded
+// box plus the "all" pseudo-box, each with its subcommands. Boxes are runtime
+// data from the embedded specs, so the tree is generated at startup rather
+// than declared statically; cobra then provides per-subcommand help, usage
+// errors and shell completion natively.
+func newRootCmd() *cobra.Command {
+	var dryRun, verbose, innerMode bool
+
+	root := &cobra.Command{
+		Use:   prog,
+		Short: "Podman sandbox launcher",
+		Long: prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
+			"start creates and starts a box container for the given project dirs without attaching, " +
+			"exec attaches to the running container, stop removes it, ls lists started boxes.",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          rootArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if innerMode {
+				return inner.Run()
+			}
+			return cmd.Help()
+		},
+	}
+	root.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "print the podman commands that would run, one per line, and exit")
+	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "print each podman command before running it and its exit code after (ignored with --dry-run)")
+	root.Flags().BoolVar(&innerMode, "inner", false, "in-container entry point (internal)")
+	_ = root.Flags().MarkHidden("inner")
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return usageError{fmt.Errorf("unknown option %s", optionName(err))}
+	})
+
+	for _, box := range spec.Boxes() {
+		root.AddCommand(newBoxCmd(box, &dryRun, &verbose))
+	}
+	root.AddCommand(newAllCmd(&dryRun, &verbose))
+	return root
+}
+
+// rootArgs rejects leftover positional args on the root: command traversal
+// consumes the box name and the subcommand, so anything left is an unknown
+// box.
+func rootArgs(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	return usageError{fmt.Errorf("unknown box %q (known boxes: %s, or \"all\")", args[0], strings.Join(spec.Boxes(), ", "))}
+}
+
+// newBoxCmd builds the group of one embedded box: the group itself (help, or
+// --show-spec) plus the start/stop/exec/ls subcommands. The group is runnable
+// so its args validator rejects stray arguments; a non-runnable group would
+// silently print help and exit 0 on "bsb <box> <dir>".
+func newBoxCmd(box string, dryRun, verbose *bool) *cobra.Command {
+	var showSpec bool
+
+	cmd := &cobra.Command{
+		Use:   box,
+		Short: "Manage the " + box + " sandbox",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if showSpec {
+				data, err := spec.JSON(box)
+				if err != nil {
+					return err
+				}
+				fmt.Fprint(cmd.OutOrStdout(), string(data))
+				return nil
+			}
+			return cmd.Help()
+		},
+	}
+	cmd.Flags().BoolVar(&showSpec, "show-spec", false, "print the embedded spec JSON of the box and exit")
+	cmd.AddCommand(
+		newStartCmd(box, dryRun, verbose),
+		newStopCmd(box, dryRun, verbose),
+		newExecCmd(box, dryRun, verbose),
+		newLsCmd(box, dryRun, verbose),
+	)
+	return cmd
+}
+
+func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
+	var roBinds, unsafeBinds, packages []string
+
+	cmd := &cobra.Command{
+		Use:   "start [dir...]",
+		Short: "Create (if needed) and start the box container, without attaching",
+		Long: "Create (if needed) and start the box container for the given project dirs, without attaching. " +
+			"The container name is derived from the dirs, so the same dir set always lands in the same container.",
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := loadSpec(box)
+			if err != nil {
+				return err
+			}
+			return exitCodeErr(runStart(prog, box, s, args, roBinds, unsafeBinds, packages, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only into the sandbox (repeatable, skipped when missing on the host)")
+	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
+	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable; NAME is a top-level attr of the pinned nixpkgs, resolved on the host with nix build)")
+	return cmd
+}
+
+func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
+	var unsafeBinds []string
+
+	cmd := &cobra.Command{
+		Use:   "stop [dir...]",
+		Short: "Remove the box container derived from the dirs",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := loadSpec(box)
+			if err != nil {
+				return err
+			}
+			return exitCodeErr(runStop(prog, box, s, args, unsafeBinds, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
+	return cmd
+}
+
+func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
+	var unsafeBinds []string
+
+	cmd := &cobra.Command{
+		Use:   "exec [dir...]",
+		Short: "Attach to the running box container",
+		Long:  "Attach to the running box container derived from the given project dirs; fails if it is not running.",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := loadSpec(box)
+			if err != nil {
+				return err
+			}
+			return exitCodeErr(runExec(prog, box, s, args, unsafeBinds, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
+	return cmd
+}
+
+func newLsCmd(box string, dryRun, verbose *bool) *cobra.Command {
+	return &cobra.Command{
+		Use:   "ls",
+		Short: "List started containers of the box",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := loadSpec(box); err != nil {
+				return err
+			}
+			return exitCodeErr(runLs(prog, box, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+}
+
+// newAllCmd builds the "all" pseudo-box: stop and ls act on every bsb
+// container regardless of box and take no project dirs. Like the box groups
+// it is runnable so stray arguments are rejected instead of silently
+// printing help.
+func newAllCmd(dryRun, verbose *bool) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "all",
+		Short: "Act on every bsb container, regardless of box",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return cmd.Help()
+		},
+	}
+	cmd.AddCommand(newAllStopCmd(dryRun, verbose), newAllLsCmd(dryRun, verbose))
+	return cmd
+}
+
+func newAllStopCmd(dryRun, verbose *bool) *cobra.Command {
+	return &cobra.Command{
+		Use:   "stop",
+		Short: "Remove every bsb container",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return exitCodeErr(runStopAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+}
+
+func newAllLsCmd(dryRun, verbose *bool) *cobra.Command {
+	return &cobra.Command{
+		Use:   "ls",
+		Short: "List every bsb container",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return exitCodeErr(runLsAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+}
+
+// loadSpec reads the embedded spec of box and exports its app name into the
+// launcher's own environment.
+func loadSpec(box string) (spec.Spec, error) {
+	s, err := spec.Load(box)
+	if err != nil {
+		return spec.Spec{}, fmt.Errorf("cannot load spec of box %s: %w", box, err)
+	}
+	exportAppName(s)
+	return s, nil
+}
+
+// exportAppName puts the spec app name into the launcher's own environment.
+// Helpers podman spawns (e.g. the pasta netns helper) inherit the podman
+// process env, not the container -e env, so the variable must be exported
+// here to reach them.
+func exportAppName(s spec.Spec) {
+	os.Setenv("APP_NAME", s.AppName)
+}
+
+// optionName extracts the flag name from a pflag parse error for the
+// "unknown option" diagnostic.
+func optionName(err error) string {
+	if name, ok := strings.CutPrefix(err.Error(), "unknown flag: "); ok {
+		return name
+	}
+	return err.Error()
+}

@@ -1,0 +1,256 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"bsb/internal/spec"
+)
+
+// execRoot builds a fresh command tree and executes it with args, capturing
+// everything the tree writes. A fresh tree per call: cobra accumulates flag
+// state across Execute calls on the same instance.
+func execRoot(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	root := newRootCmd()
+	buf := new(bytes.Buffer)
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs(args)
+	err := root.Execute()
+	return buf.String(), err
+}
+
+// testBox returns the first embedded box name; the tests derive everything
+// from the embedded specs so they hold for any box set (the committed
+// example spec in dev builds, user boxes in specsdir builds).
+func testBox(t *testing.T) string {
+	t.Helper()
+	boxes := spec.Boxes()
+	if len(boxes) == 0 {
+		t.Fatal("no embedded boxes")
+	}
+	return boxes[0]
+}
+
+// subNames lists the direct subcommand names of cmd, sorted.
+func subNames(cmd *cobra.Command) []string {
+	var names []string
+	for _, c := range cmd.Commands() {
+		names = append(names, c.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// findSub returns the direct subcommand of cmd with the given name.
+func findSub(t *testing.T, cmd *cobra.Command, name string) *cobra.Command {
+	t.Helper()
+	for _, c := range cmd.Commands() {
+		if c.Name() == name {
+			return c
+		}
+	}
+	t.Fatalf("command %q has no subcommand %q", cmd.CommandPath(), name)
+	return nil
+}
+
+func TestTreeStructure(t *testing.T) {
+	root := newRootCmd()
+	boxes := spec.Boxes()
+	if len(boxes) == 0 {
+		t.Fatal("no embedded boxes")
+	}
+
+	want := append(slices.Clone(boxes), "all")
+	slices.Sort(want)
+	if got := subNames(root); !slices.Equal(got, want) {
+		t.Errorf("root subcommands = %v, want %v", got, want)
+	}
+	for _, box := range boxes {
+		boxCmd := findSub(t, root, box)
+		if got, want := subNames(boxCmd), []string{"exec", "ls", "start", "stop"}; !slices.Equal(got, want) {
+			t.Errorf("box %s subcommands = %v, want %v", box, got, want)
+		}
+	}
+	all := findSub(t, root, "all")
+	if got, want := subNames(all), []string{"ls", "stop"}; !slices.Equal(got, want) {
+		t.Errorf("all subcommands = %v, want %v", got, want)
+	}
+
+	// the in-container entry point stays a hidden root flag
+	if f := root.Flags().Lookup("inner"); f == nil || !f.Hidden {
+		t.Errorf("inner flag = %v, want a hidden root flag", f)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	box := testBox(t)
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"unknown box", []string{"bogus"}},
+		{"unknown box with subcommand", []string{"bogus", "ls"}},
+		{"unknown subcommand", []string{box, "bogus"}},
+		{"box group takes no dirs", []string{box, "/a"}},
+		{"all does not support start", []string{"all", "start"}},
+		{"all does not support exec", []string{"all", "exec"}},
+		{"all stop takes no dirs", []string{"all", "stop", "/a"}},
+		{"all ls takes no dirs", []string{"all", "ls", "/a"}},
+		{"ls takes no dirs", []string{box, "ls", "/a"}},
+		{"unknown flag", []string{box, "ls", "--bogus"}},
+		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
+		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
+	}
+	for _, tc := range cases {
+		_, err := execRoot(t, tc.args...)
+		if !errors.Is(err, errUsage) {
+			t.Errorf("%s: %v error = %v, want errUsage", tc.name, tc.args, err)
+		}
+		if got := exitCode(err); got != 2 {
+			t.Errorf("%s: %v exit code = %d, want 2", tc.name, tc.args, got)
+		}
+	}
+}
+
+func TestHelp(t *testing.T) {
+	box := testBox(t)
+
+	// bare bsb prints help listing the boxes
+	out, err := execRoot(t)
+	if err != nil {
+		t.Fatalf("bare bsb: %v", err)
+	}
+	for _, b := range append(spec.Boxes(), "all") {
+		if !strings.Contains(out, b) {
+			t.Errorf("root help missing %q", b)
+		}
+	}
+
+	// the box group prints help listing its subcommands
+	out, err = execRoot(t, box)
+	if err != nil {
+		t.Fatalf("bsb %s: %v", box, err)
+	}
+	for _, sub := range []string{"start", "stop", "exec", "ls"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("box %s help missing %q", box, sub)
+		}
+	}
+
+	// subcommand help is specific: its own usage line, no sibling commands
+	out, err = execRoot(t, box, "exec", "--help")
+	if err != nil {
+		t.Fatalf("bsb %s exec --help: %v", box, err)
+	}
+	if !strings.Contains(out, "bsb "+box+" exec") {
+		t.Errorf("exec help missing its own usage line:\n%s", out)
+	}
+	for _, unwanted := range []string{"start [dir...]", "Create (if needed)"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("exec help leaks sibling command text %q:\n%s", unwanted, out)
+		}
+	}
+}
+
+func TestShowSpec(t *testing.T) {
+	box := testBox(t)
+	out, err := execRoot(t, box, "--show-spec")
+	if err != nil {
+		t.Fatalf("bsb %s --show-spec: %v", box, err)
+	}
+	want, err := spec.JSON(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != string(want) {
+		t.Errorf("show-spec output differs from the embedded spec of %s", box)
+	}
+}
+
+func TestCompletion(t *testing.T) {
+	box := testBox(t)
+
+	// the root completes the box names and "all"
+	out, err := execRoot(t, "__complete", "")
+	if err != nil {
+		t.Fatalf("__complete root: %v", err)
+	}
+	for _, b := range append(spec.Boxes(), "all") {
+		if !strings.Contains(out, b) {
+			t.Errorf("root completion missing %q", b)
+		}
+	}
+
+	// a box completes its subcommands
+	out, err = execRoot(t, "__complete", box, "")
+	if err != nil {
+		t.Fatalf("__complete box: %v", err)
+	}
+	for _, sub := range []string{"start", "stop", "exec", "ls"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("box %s completion missing %q", box, sub)
+		}
+	}
+
+	// all completes only stop and ls
+	out, err = execRoot(t, "__complete", "all", "")
+	if err != nil {
+		t.Fatalf("__complete all: %v", err)
+	}
+	for _, sub := range []string{"stop", "ls"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("all completion missing %q", sub)
+		}
+	}
+	for _, unwanted := range []string{"start", "exec"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("all completion unexpectedly offers %q", unwanted)
+		}
+	}
+}
+
+func TestFlagScoping(t *testing.T) {
+	box := testBox(t)
+	root := newRootCmd()
+	boxCmd := findSub(t, root, box)
+
+	for _, flag := range []string{"dry-run", "verbose"} {
+		if root.PersistentFlags().Lookup(flag) == nil {
+			t.Errorf("root missing persistent flag --%s", flag)
+		}
+	}
+	if boxCmd.Flags().Lookup("show-spec") == nil {
+		t.Errorf("box group missing flag --show-spec")
+	}
+
+	startCmd := findSub(t, boxCmd, "start")
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+		if startCmd.Flags().Lookup(flag) == nil {
+			t.Errorf("start missing flag --%s", flag)
+		}
+	}
+
+	execCmd := findSub(t, boxCmd, "exec")
+	if execCmd.Flags().Lookup("unsafe-bind") == nil {
+		t.Errorf("exec missing flag --unsafe-bind")
+	}
+	for _, flag := range []string{"ro-bind", "package"} {
+		if execCmd.Flags().Lookup(flag) != nil {
+			t.Errorf("exec unexpectedly has flag --%s", flag)
+		}
+	}
+
+	lsCmd := findSub(t, boxCmd, "ls")
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+		if lsCmd.Flags().Lookup(flag) != nil {
+			t.Errorf("ls unexpectedly has flag --%s", flag)
+		}
+	}
+}
