@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -167,7 +168,60 @@ func runStopAll(prog string, dryRun, verbose bool, out io.Writer) int {
 	return 0
 }
 
-// runLs lists the started containers of one box as "box container" lines.
+// inspectedContainer is the subset of podman inspect JSON output bsb
+// needs: the container name and its labels.
+type inspectedContainer struct {
+	Name   string `json:"Name"`
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+}
+
+// inspectMetas parses podman inspect JSON output into the decodable meta
+// of each container, keyed by name (podman may prefix names with "/").
+// Containers without a decodable bsb.meta label are absent from the map.
+func inspectMetas(raw string) (map[string]meta.Meta, error) {
+	var inspected []inspectedContainer
+	if err := json.Unmarshal([]byte(raw), &inspected); err != nil {
+		return nil, fmt.Errorf("cannot parse podman inspect output: %w", err)
+	}
+	metas := make(map[string]meta.Meta, len(inspected))
+	for _, c := range inspected {
+		name := strings.TrimPrefix(c.Name, "/")
+		if m, err := meta.Decode(c.Config.Labels[meta.Label]); err == nil {
+			metas[name] = m
+		}
+	}
+	return metas, nil
+}
+
+// renderLs writes one block per container: the ID, then the meta payload
+// (project, mounts with modes, packages). Containers without usable meta
+// get a note instead of failing the whole listing.
+func renderLs(out io.Writer, names []string, metas map[string]meta.Meta) {
+	for i, name := range names {
+		if i > 0 {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, name)
+		m, ok := metas[name]
+		if !ok {
+			fmt.Fprintln(out, "  (no usable meta label)")
+			continue
+		}
+		fmt.Fprintf(out, "  project: %s\n", m.Project)
+		fmt.Fprintln(out, "  mounts:")
+		for _, mnt := range m.Mounts {
+			fmt.Fprintf(out, "    %s (%s)\n", mnt.Src, mnt.Mode)
+		}
+		if len(m.Packages) > 0 {
+			fmt.Fprintf(out, "  packages: %s\n", strings.Join(m.Packages, ", "))
+		}
+	}
+}
+
+// runLs lists the box's started containers with their meta: ID, project,
+// mounts with modes and packages from the bsb.meta label.
 func runLs(prog, box string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	names, err := r.query(podman.ListArgs("box="+box, "{{.Names}}")...)
@@ -175,9 +229,21 @@ func runLs(prog, box string, dryRun, verbose bool, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 1
 	}
-	for _, name := range strings.Fields(names) {
-		fmt.Fprintf(out, "%s %s\n", box, name)
+	list := strings.Fields(names)
+	if len(list) == 0 {
+		return 0
 	}
+	raw, err := r.query(podman.InspectArgs(list...)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	metas, err := inspectMetas(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	renderLs(out, list, metas)
 	return 0
 }
 

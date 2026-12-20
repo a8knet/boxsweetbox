@@ -34,6 +34,7 @@ func TestSimpleArgs(t *testing.T) {
 		{"container exists", ContainerExistsArgs("bsb-example-x-1de05146"), []string{"container", "exists", "bsb-example-x-1de05146"}},
 		{"inspect", InspectRunningArgs("bsb-example-x-1de05146"), []string{"container", "inspect", "bsb-example-x-1de05146", "--format", "{{.State.Running}}"}},
 		{"inspect meta", InspectMetaArgs("bsb-example-x-1de05146"), []string{"container", "inspect", "bsb-example-x-1de05146", "--format", `{{index .Config.Labels "bsb.meta"}}`}},
+		{"inspect json", InspectArgs("a", "b"), []string{"container", "inspect", "a", "b"}},
 		{"rm", RemoveArgs("bsb-example-x-1de05146"), []string{"rm", "-f", "bsb-example-x-1de05146"}},
 		{"ls box", ListArgs("box=example", "{{.Names}}"), []string{"container", "ls", "-a", "--filter", "label=box=example", "--format", "{{.Names}}"}},
 		{"ls all", ListArgs(AppLabel, `{{.Label "box"}} {{.Names}}`), []string{"container", "ls", "-a", "--filter", "label=app=bsb", "--format", `{{.Label "box"}} {{.Names}}`}},

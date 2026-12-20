@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"strings"
 	"testing"
+
+	"bsb/internal/meta"
 )
 
 func TestMatchContainerID(t *testing.T) {
@@ -42,5 +46,80 @@ func TestMatchContainerID(t *testing.T) {
 	_, err := matchContainerID([]string{"bsb-vibe-a-deadbeef", "bsb-vibe-b-deadbeef"}, "deadbeef")
 	if err == nil || !strings.Contains(err.Error(), "bsb-vibe-a-deadbeef") {
 		t.Errorf("ambiguous error = %v, want it to list the candidates", err)
+	}
+}
+
+func TestInspectMetas(t *testing.T) {
+	metaJSON, err := meta.Encode(meta.Meta{
+		Version:  meta.Version,
+		Project:  "/home/u/proj",
+		Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+		Packages: []string{"curl"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// one decodable meta (name with a leading slash, as podman may
+	// prefix), one container without the label, one with corrupt JSON
+	raw := fmt.Sprintf(`[
+		{"Name": "/bsb-vibe-proj-a1b2c3d4", "Config": {"Labels": {"app": "bsb", "bsb.meta": %q}}},
+		{"Name": "bsb-vibe-old-c0ffee00", "Config": {"Labels": {}}},
+		{"Name": "bsb-vibe-bad-deadbeef", "Config": {"Labels": {"bsb.meta": "not json"}}}
+	]`, metaJSON)
+	metas, err := inspectMetas(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 1 {
+		t.Fatalf("inspectMetas returned %d metas, want 1 (only the decodable one): %v", len(metas), metas)
+	}
+	m, ok := metas["bsb-vibe-proj-a1b2c3d4"]
+	if !ok {
+		t.Fatalf("meta for the slashed name missing (leading / not trimmed?): %v", metas)
+	}
+	if m.Project != "/home/u/proj" || len(m.Packages) != 1 || m.Packages[0] != "curl" {
+		t.Errorf("meta = %+v", m)
+	}
+	if _, err := inspectMetas("not json"); err == nil {
+		t.Errorf("inspectMetas(not json) succeeded, want error")
+	}
+}
+
+func TestRenderLs(t *testing.T) {
+	names := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-old-c0ffee00"}
+	metas := map[string]meta.Meta{
+		"bsb-vibe-proj-a1b2c3d4": {
+			Version: meta.Version,
+			Project: "/home/u/proj",
+			Mounts: []meta.Mount{
+				{Src: "/home/u/proj", Mode: "rw"},
+				{Src: "/home/u/shared", Mode: "ro"},
+			},
+			Packages: []string{"curl", "jq"},
+		},
+	}
+	var buf bytes.Buffer
+	renderLs(&buf, names, metas)
+	want := `bsb-vibe-proj-a1b2c3d4
+  project: /home/u/proj
+  mounts:
+    /home/u/proj (rw)
+    /home/u/shared (ro)
+  packages: curl, jq
+
+bsb-vibe-old-c0ffee00
+  (no usable meta label)
+`
+	if buf.String() != want {
+		t.Errorf("renderLs =\n%q\nwant\n%q", buf.String(), want)
+	}
+
+	// no packages line when the list is empty
+	buf.Reset()
+	renderLs(&buf, names[:1], map[string]meta.Meta{
+		names[0]: {Version: meta.Version, Project: "/p", Mounts: []meta.Mount{{Src: "/p", Mode: "rw"}}},
+	})
+	if strings.Contains(buf.String(), "packages") {
+		t.Errorf("renderLs printed a packages line for an empty list:\n%s", buf.String())
 	}
 }

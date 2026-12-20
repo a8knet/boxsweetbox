@@ -57,6 +57,12 @@ func InspectMetaArgs(name string) []string {
 	return []string{"container", "inspect", name, "--format", `{{index .Config.Labels "` + meta.Label + `"}}`}
 }
 
+// InspectArgs inspects the given containers with the default JSON output,
+// parsed by the caller; one call for any number of containers.
+func InspectArgs(names ...string) []string {
+	return append([]string{"container", "inspect"}, names...)
+}
+
 // RemoveArgs force-removes the container.
 func RemoveArgs(name string) []string {
 	return []string{"rm", "-f", name}

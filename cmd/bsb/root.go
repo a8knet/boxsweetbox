@@ -184,8 +184,10 @@ func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
 func newLsCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "ls",
-		Short: "List started containers of the box",
-		Args:  usageArgs(cobra.NoArgs),
+		Short: "List started containers with their meta",
+		Long: "List the box's started containers: ID, project dir, mounts with modes and " +
+			"packages, read from each container's meta label.",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
@@ -227,7 +229,9 @@ func newAllLsCmd(dryRun, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "ls",
 		Short: "List every bsb container",
-		Args:  usageArgs(cobra.NoArgs),
+		Long: "List every bsb container as compact box-and-name lines; " +
+			"use bsb <box> ls for per-container details.",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return exitCodeErr(runLsAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
 		},
