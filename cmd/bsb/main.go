@@ -79,6 +79,34 @@ func parseCLI(args, boxes []string) (cli, error) {
 	return c, nil
 }
 
+// completeArgs provides dynamic shell completion for the positional args:
+// box names come from the embedded specs (runtime data, not cobra
+// subcommands), so every generated shell script asks the binary via
+// __complete. Position 0 is the box (or "all"), position 1 the subcommand,
+// the rest are project dirs left to the shell's file completion.
+func completeArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	filter := func(cands []string) []string {
+		var out []string
+		for _, c := range cands {
+			if strings.HasPrefix(c, toComplete) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	switch len(args) {
+	case 0:
+		return filter(append(spec.Boxes(), "all")), cobra.ShellCompDirectiveNoFileComp
+	case 1:
+		if args[0] == "all" {
+			return filter([]string{"stop", "ls"}), cobra.ShellCompDirectiveNoFileComp
+		}
+		return filter([]string{"start", "stop", "exec", "ls"}), cobra.ShellCompDirectiveNoFileComp
+	default:
+		return nil, cobra.ShellCompDirectiveDefault
+	}
+}
+
 func run(args []string) int {
 	prog := "bsb"
 
@@ -86,12 +114,13 @@ func run(args []string) int {
 	var roBinds, unsafeBinds, packages []string
 
 	root := &cobra.Command{
-		Use:           prog + " <box|all> <start|stop|exec|ls> [dir...]",
-		Short:         "Podman sandbox launcher",
-		Long:          prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): start creates and starts a box container for the given project dirs without attaching, exec attaches to the running container, stop removes it, ls lists started boxes.",
-		SilenceUsage:  true,
-		SilenceErrors: true,
-		Args:          cobra.ArbitraryArgs,
+		Use:               prog + " <box|all> <start|stop|exec|ls> [dir...]",
+		Short:             "Podman sandbox launcher",
+		Long:              prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): start creates and starts a box container for the given project dirs without attaching, exec attaches to the running container, stop removes it, ls lists started boxes.",
+		SilenceUsage:      true,
+		SilenceErrors:     true,
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: completeArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if innerMode {
 				if err := inner.Run(); err != nil {
