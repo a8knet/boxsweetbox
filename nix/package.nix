@@ -22,7 +22,8 @@ buildGoModule {
   # uses the committed example so go:embed always has files to embed
   preBuild = lib.optionalString (specsDir != null) ''
     rm -rf internal/spec/specs
-    cp -r ${specsDir} internal/spec/specs
+    # -L dereferences: linkFarm specsDir is symlinks, go:embed skips them
+    cp -rL ${specsDir} internal/spec/specs
   '';
 
   doCheck = true;
