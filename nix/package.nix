@@ -32,8 +32,9 @@ buildGoModule {
 
   postInstall = ''
     "$out/bin/${pname}" completion bash --no-descriptions > bsb.bash
+    "$out/bin/${pname}" completion zsh --no-descriptions > bsb.zsh
     "$out/bin/${pname}" completion fish --no-descriptions > bsb.fish
-    installShellCompletion --cmd ${pname} bsb.bash bsb.fish
+    installShellCompletion --cmd ${pname} bsb.bash bsb.zsh bsb.fish
   '';
 
   meta = {
