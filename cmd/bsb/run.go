@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/nix"
 	"bsb/internal/podman"
@@ -102,21 +103,50 @@ func stdoutIsTTY() bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-func runStop(prog, box string, s spec.Spec, dirs, unsafeBinds []string, dryRun, verbose bool, out io.Writer) int {
+// matchContainerID finds the unique container among names matching id: an
+// exact full-name match or a suffix match (the name ends with "-"+id, so
+// digest and slug-digest forms work too). Zero or multiple matches are
+// errors.
+func matchContainerID(names []string, id string) (string, error) {
+	var matches []string
+	for _, n := range names {
+		if n == id || strings.HasSuffix(n, "-"+id) {
+			matches = append(matches, n)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("no container matching %q", id)
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("ambiguous container ID %q, matches: %s", id, strings.Join(matches, ", "))
+	}
+}
+
+// resolveContainerID lists the box's containers and resolves id to a full
+// container name. Usage problems (no match, ambiguous) exit 2, podman
+// failures exit 1; messages are printed here like the other run helpers.
+func (r *runner) resolveContainerID(prog, box, id string) (string, int) {
+	out, err := r.query(podman.ListArgs("box="+box, "{{.Names}}")...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return "", 1
+	}
+	name, err := matchContainerID(strings.Fields(out), id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v (box %s)\n", prog, err, box)
+		return "", 2
+	}
+	return name, 0
+}
+
+// runStop removes the container resolved from the ID.
+func runStop(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
-	}
-	name, _, _, err := naming.Resolve(box, dirs, unsafe)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
-	}
-	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: no container %s\n", prog, name)
-		return 1
+	name, code := r.resolveContainerID(prog, box, id)
+	if code != 0 {
+		return code
 	}
 	return r.run(podman.RemoveArgs(name)...)
 }
@@ -167,25 +197,26 @@ func runLsAll(prog string, dryRun, verbose bool, out io.Writer) int {
 	return 0
 }
 
-// runExec attaches to the running box container derived from dirs.
-func runExec(prog, box string, s spec.Spec, dirs, unsafeBinds []string, dryRun, verbose bool, out io.Writer) int {
+// runExec attaches to the running container resolved from the ID; the
+// working dir comes from the container's bsb.meta label, written at start.
+func runExec(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
-	}
-	name, project, _, err := naming.Resolve(box, dirs, unsafe)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
-	}
-	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: no container %s\n", prog, name)
-		return 1
+	name, code := r.resolveContainerID(prog, box, id)
+	if code != 0 {
+		return code
 	}
 	if running, err := r.query(podman.InspectRunningArgs(name)...); err != nil || running != "true" {
 		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, name)
+		return 1
+	}
+	raw, err := r.query(podman.InspectMetaArgs(name)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	m, err := meta.Decode(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s %s start <dirs>\n", prog, name, err, prog, box)
 		return 1
 	}
 	self, err := os.Executable()
@@ -193,7 +224,7 @@ func runExec(prog, box string, s spec.Spec, dirs, unsafeBinds []string, dryRun, 
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
 	}
-	return r.run(podman.ExecArgs(name, project, stdoutIsTTY(), self)...)
+	return r.run(podman.ExecArgs(name, m.Project, stdoutIsTTY(), self)...)
 }
 
 func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages []string, dryRun, verbose bool, out io.Writer) int {
@@ -216,6 +247,33 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		return 2
 	}
 	uid := strconv.Itoa(os.Getuid())
+
+	// record what the user passed in the bsb.meta label: the working
+	// project, the actually-mounted user dirs with their modes (ro-binds
+	// missing on the host are skipped, mirroring ExtraROMounts) and the
+	// package attrs
+	metaMounts := make([]meta.Mount, 0, len(projects)+len(roBinds)+len(unsafe))
+	for _, p := range projects {
+		metaMounts = append(metaMounts, meta.Mount{Src: p, Mode: "rw"})
+	}
+	for _, d := range roBinds {
+		if _, statErr := os.Stat(d); statErr == nil {
+			metaMounts = append(metaMounts, meta.Mount{Src: naming.Realpath(d), Mode: "ro"})
+		}
+	}
+	for _, d := range unsafe {
+		metaMounts = append(metaMounts, meta.Mount{Src: d, Mode: "rw"})
+	}
+	metaJSON, err := meta.Encode(meta.Meta{
+		Version:  meta.Version,
+		Project:  project,
+		Mounts:   metaMounts,
+		Packages: packages,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, prog+":", err)
+		return 1
+	}
 
 	// resolve CLI extras before any podman command so a bad attr aborts early
 	extraPath, err := resolvePackages(prog, s, packages, r)
@@ -274,9 +332,14 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		}
 		mounts = append(mounts, podman.ExtraROMounts(roBinds)...)
 		mounts = append(mounts, podman.UnsafeMounts(unsafeBinds)...)
-		if code := r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid)...); code != 0 {
+		if code := r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...); code != 0 {
 			return code
 		}
+	}
+	if !dryRun {
+		// the ID exec and stop take, on both the created and the
+		// already-running path
+		fmt.Fprintln(out, name)
 	}
 	return 0
 }

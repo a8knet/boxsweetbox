@@ -107,6 +107,12 @@ func TestUsageErrors(t *testing.T) {
 		{"unknown flag", []string{box, "ls", "--bogus"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
 		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
+		{"exec needs an ID", []string{box, "exec"}},
+		{"exec takes exactly one ID", []string{box, "exec", "a", "b"}},
+		{"stop needs an ID", []string{box, "stop"}},
+		{"stop takes exactly one ID", []string{box, "stop", "a", "b"}},
+		{"exec no longer takes unsafe-bind", []string{box, "exec", "someid", "--unsafe-bind", "/a"}},
+		{"stop no longer takes unsafe-bind", []string{box, "stop", "someid", "--unsafe-bind", "/a"}},
 	}
 	for _, tc := range cases {
 		_, err := execRoot(t, tc.args...)
@@ -165,6 +171,9 @@ func TestHelp(t *testing.T) {
 	}
 	if !strings.Contains(out, "bsb "+box+" exec") {
 		t.Errorf("exec help missing its own usage line:\n%s", out)
+	}
+	if !strings.Contains(out, "exec <container-id>") {
+		t.Errorf("exec help missing the container-id arg:\n%s", out)
 	}
 	for _, unwanted := range []string{"start [dir...]", "Create (if needed)"} {
 		if strings.Contains(out, unwanted) {
@@ -269,13 +278,13 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 
-	execCmd := findSub(t, boxCmd, "exec")
-	if execCmd.Flags().Lookup("unsafe-bind") == nil {
-		t.Errorf("exec missing flag --unsafe-bind")
-	}
-	for _, flag := range []string{"ro-bind", "package"} {
-		if execCmd.Flags().Lookup(flag) != nil {
-			t.Errorf("exec unexpectedly has flag --%s", flag)
+	// exec and stop take a container ID only: no local flags at all
+	for _, sub := range []string{"exec", "stop"} {
+		subCmd := findSub(t, boxCmd, sub)
+		for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+			if subCmd.Flags().Lookup(flag) != nil {
+				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
+			}
 		}
 	}
 

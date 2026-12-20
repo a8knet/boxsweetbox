@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/spec"
 )
@@ -17,9 +18,11 @@ import (
 const AppLabel = "app=bsb"
 
 // Labels returns the labels every bsb container carries: the app label plus
-// the box name, so containers of one box can be listed by "box=<name>".
-func Labels(box string) []string {
-	return []string{AppLabel, "box=" + box}
+// the box name, flat so podman label filters (all stop/ls, prune, box
+// listing) can match them, plus the JSON meta payload under bsb.meta,
+// which filters cannot see inside.
+func Labels(box, metaJSON string) []string {
+	return []string{AppLabel, "box=" + box, meta.Label + "=" + metaJSON}
 }
 
 // PruneArgs reaps leftover stopped bsb containers; running ones are left
@@ -48,6 +51,12 @@ func InspectRunningArgs(name string) []string {
 	return []string{"container", "inspect", name, "--format", "{{.State.Running}}"}
 }
 
+// InspectMetaArgs reads the bsb.meta label of one container; a missing
+// label makes podman print "<no value>", which meta.Decode rejects.
+func InspectMetaArgs(name string) []string {
+	return []string{"container", "inspect", name, "--format", `{{index .Config.Labels "` + meta.Label + `"}}`}
+}
+
 // RemoveArgs force-removes the container.
 func RemoveArgs(name string) []string {
 	return []string{"rm", "-f", name}
@@ -63,12 +72,12 @@ func ListArgs(label, format string) []string {
 // runtime env, the /nix bind, the passed env, the mounts, then workdir,
 // image and the idle command. The sandbox idles in the background; stdin
 // belongs to the exec attach, not to this command.
-func RunArgs(s spec.Spec, box, name, project string, envs, mounts []string, uid string) []string {
+func RunArgs(s spec.Spec, box, name, project string, envs, mounts []string, uid, metaJSON string) []string {
 	args := []string{
 		"run", "-d", "--pull=never",
 		"--name", name,
 	}
-	for _, l := range Labels(box) {
+	for _, l := range Labels(box, metaJSON) {
 		args = append(args, "--label", l)
 	}
 	// idling on a bare sleep leaves pid 1 without a SIGTERM handler, and

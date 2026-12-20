@@ -15,8 +15,8 @@ import (
 // errUsage marks command-line usage errors; they exit with code 2.
 var errUsage = errors.New("usage error")
 
-// unsafeBindUsage is the --unsafe-bind flag help, shared by the subcommands
-// that accept the flag. Kept to one line: fang does not wrap flag
+// unsafeBindUsage is the --unsafe-bind flag help (start only since the
+// container-ID workflow). Kept to one line: fang does not wrap flag
 // descriptions, the blocklist details live in the start Long text.
 const unsafeBindUsage = "bind a host directory read-write, bypassing the blocklist"
 
@@ -131,6 +131,7 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 		Short: "Create (if needed) and start the box container, without attaching",
 		Long: "Create (if needed) and start the box container for the given project dirs, without attaching. " +
 			"The container name is derived from the dirs, so the same dir set always lands in the same container. " +
+			"Prints the container ID on success; pass it to exec and stop. " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
 			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
@@ -150,42 +151,34 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 }
 
 func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
-	var unsafeBinds []string
-
-	cmd := &cobra.Command{
-		Use:   "stop [dir...]",
-		Short: "Remove the box container derived from the dirs",
-		Args:  cobra.ArbitraryArgs,
+	return &cobra.Command{
+		Use:   "stop <container-id>",
+		Short: "Remove the container with the given ID",
+		Long:  "Remove the container with the given ID, as printed by start and listed by ls.",
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := loadSpec(box)
-			if err != nil {
+			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runStop(prog, box, s, args, unsafeBinds, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runStop(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
-	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
-	return cmd
 }
 
 func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
-	var unsafeBinds []string
-
-	cmd := &cobra.Command{
-		Use:   "exec [dir...]",
-		Short: "Attach to the running box container",
-		Long:  "Attach to the running box container derived from the given project dirs; fails if it is not running.",
-		Args:  cobra.ArbitraryArgs,
+	return &cobra.Command{
+		Use:   "exec <container-id>",
+		Short: "Attach to the running container",
+		Long: "Attach to the running container with the given ID, as printed by start and listed by ls; " +
+			"fails if it is not running. The working dir comes from the container's meta label.",
+		Args: usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := loadSpec(box)
-			if err != nil {
+			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runExec(prog, box, s, args, unsafeBinds, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runExec(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
-	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
-	return cmd
 }
 
 func newLsCmd(box string, dryRun, verbose *bool) *cobra.Command {

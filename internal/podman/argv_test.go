@@ -33,6 +33,7 @@ func TestSimpleArgs(t *testing.T) {
 		{"load", LoadArgs(), []string{"load", "-q"}},
 		{"container exists", ContainerExistsArgs("bsb-example-x-1de05146"), []string{"container", "exists", "bsb-example-x-1de05146"}},
 		{"inspect", InspectRunningArgs("bsb-example-x-1de05146"), []string{"container", "inspect", "bsb-example-x-1de05146", "--format", "{{.State.Running}}"}},
+		{"inspect meta", InspectMetaArgs("bsb-example-x-1de05146"), []string{"container", "inspect", "bsb-example-x-1de05146", "--format", `{{index .Config.Labels "bsb.meta"}}`}},
 		{"rm", RemoveArgs("bsb-example-x-1de05146"), []string{"rm", "-f", "bsb-example-x-1de05146"}},
 		{"ls box", ListArgs("box=example", "{{.Names}}"), []string{"container", "ls", "-a", "--filter", "label=box=example", "--format", "{{.Names}}"}},
 		{"ls all", ListArgs(AppLabel, `{{.Label "box"}} {{.Names}}`), []string{"container", "ls", "-a", "--filter", "label=app=bsb", "--format", `{{.Label "box"}} {{.Names}}`}},
@@ -48,12 +49,14 @@ func TestRunArgsGolden(t *testing.T) {
 	s := exampleSpec(t)
 	envs := []string{"PATH", "HOME", "OPENCODE_TOKEN=abc"}
 	mounts := []string{"/etc/nix:/etc/nix:ro", "/home/u/proj:/home/u/proj:rw"}
-	got := RunArgs(s, "example", "bsb-example-myproj-1de05146", "/home/u/proj", envs, mounts, "1000")
+	metaJSON := `{"v":1,"project":"/home/u/proj","mounts":[{"src":"/home/u/proj","mode":"rw"}]}`
+	got := RunArgs(s, "example", "bsb-example-myproj-1de05146", "/home/u/proj", envs, mounts, "1000", metaJSON)
 	want := []string{
 		"run", "-d", "--pull=never",
 		"--name", "bsb-example-myproj-1de05146",
 		"--label", "app=bsb",
 		"--label", "box=example",
+		"--label", "bsb.meta=" + metaJSON,
 		"--init", "--init-path", "/nix/store/00000000000000000000000000000000-catatonit/bin/catatonit",
 		"--userns=keep-id", "--group-add", "keep-groups", "--network", "pasta",
 		"--cap-drop=ALL", "--security-opt", "no-new-privileges", "--pids-limit=4096",
