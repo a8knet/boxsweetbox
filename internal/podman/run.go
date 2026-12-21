@@ -3,6 +3,7 @@ package podman
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -68,7 +69,9 @@ func LoadImage(stream string) int {
 		return 1
 	}
 	loadCmd.Stdin = pipe
-	loadCmd.Stdout, loadCmd.Stderr = os.Stdout, os.Stderr
+	// stdout carries only the loaded image ID, noise for the caller;
+	// stderr keeps load errors visible
+	loadCmd.Stdout, loadCmd.Stderr = io.Discard, os.Stderr
 	if err := loadCmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "podman:", err)
 		return 1

@@ -27,6 +27,7 @@ func TestPrintDevEnvArgsGolden(t *testing.T) {
 	got := PrintDevEnvArgs("/home/u/proj", "")
 	want := []string{
 		"print-dev-env", "--json",
+		"--no-write-lock-file",
 		"--extra-experimental-features", "nix-command flakes",
 		"/home/u/proj",
 	}
@@ -39,12 +40,31 @@ func TestPrintDevEnvArgsPinnedNixpkgs(t *testing.T) {
 	got := PrintDevEnvArgs("/home/u/proj", "/nix/store/abc-source")
 	want := []string{
 		"print-dev-env", "--json",
+		"--no-write-lock-file",
 		"--extra-experimental-features", "nix-command flakes",
 		"--override-input", "nixpkgs", "/nix/store/abc-source",
 		"/home/u/proj",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("PrintDevEnvArgs = %q, want %q", got, want)
+	}
+}
+
+func TestNoDevShell(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   bool
+	}{
+		{"no devShell", "error: flake 'git+file:///x' does not provide attribute 'devShells.x86_64-linux.default', 'devShell.x86_64-linux'", true},
+		{"eval failure", "error: syntax error in flake.nix", false},
+		{"missing override path", "error: path '/nix/store/abc-source' does not exist", false},
+		{"empty", "", false},
+	}
+	for _, c := range cases {
+		if got := NoDevShell([]byte(c.stderr)); got != c.want {
+			t.Errorf("%s: NoDevShell(%q) = %v, want %v", c.name, c.stderr, got, c.want)
+		}
 	}
 }
 

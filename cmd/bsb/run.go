@@ -469,12 +469,19 @@ func resolveDevShells(prog string, s spec.Spec, projects []string, r *runner) (p
 		} else if r.verbose {
 			fmt.Fprintln(os.Stderr, line)
 		}
-		data, resolveErr := nix.PrintDevEnv(p, s.NixpkgsPath)
+		data, nixStderr, resolveErr := nix.PrintDevEnv(p, s.NixpkgsPath)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, exec.ErrNotFound) {
 				return nil, nil, resolveErr
 			}
-			fmt.Fprintf(os.Stderr, "%s: warning: %s has no usable devShell, binding only: %v\n", prog, p, resolveErr)
+			if nix.NoDevShell(nixStderr) {
+				fmt.Fprintf(os.Stderr, "%s: warning: %s has no devShell, binding only\n", prog, p)
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: warning: %s devShell evaluation failed, binding only\n", prog, p)
+			}
+			if r.verbose && len(nixStderr) > 0 {
+				fmt.Fprintln(os.Stderr, strings.TrimRight(string(nixStderr), "\n"))
+			}
 			continue
 		}
 		dp, de, parseErr := nix.DevEnv(data)

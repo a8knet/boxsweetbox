@@ -4,6 +4,7 @@
 package nix
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -58,9 +59,12 @@ func Resolve(ref string) ([]string, error) {
 // input is overridden with that source path, so the devShell evaluates
 // against the same nixpkgs the host system was built with instead of the
 // project's own locked (and possibly not yet fetched) nixpkgs.
+// --no-write-lock-file keeps that intentional override from making nix
+// want to rewrite (and warn about) the project's lock file.
 func PrintDevEnvArgs(dir, nixpkgsPath string) []string {
 	args := []string{
 		"print-dev-env", "--json",
+		"--no-write-lock-file",
 		"--extra-experimental-features", "nix-command flakes",
 	}
 	if nixpkgsPath != "" {
@@ -69,13 +73,15 @@ func PrintDevEnvArgs(dir, nixpkgsPath string) []string {
 	return append(args, dir)
 }
 
-// PrintDevEnv runs nix print-dev-env for the flake in dir. The child gets a
-// minimal environment so host variables (tokens, SSH_AUTH_SOCK, interactive
-// shell state) do not leak into the printed variables.
-func PrintDevEnv(dir, nixpkgsPath string) ([]byte, error) {
+// PrintDevEnv runs nix print-dev-env for the flake in dir, capturing stderr
+// for the caller to classify (no devShell vs evaluation failure) and show
+// in verbose mode. The child gets a minimal environment so host variables
+// (tokens, SSH_AUTH_SOCK, interactive shell state) do not leak into the
+// printed variables.
+func PrintDevEnv(dir, nixpkgsPath string) (data, errOut []byte, err error) {
 	nixPath, err := exec.LookPath("nix")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cmd := exec.Command(nixPath, PrintDevEnvArgs(dir, nixpkgsPath)...)
 	cmd.Env = []string{
@@ -87,8 +93,18 @@ func PrintDevEnv(dir, nixpkgsPath string) ([]byte, error) {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
-	cmd.Stderr = os.Stderr
-	return cmd.Output()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	data, err = cmd.Output()
+	return data, stderr.Bytes(), err
+}
+
+// NoDevShell reports whether captured nix stderr is the "flake provides no
+// devShell" error, as opposed to a genuine evaluation failure.
+func NoDevShell(stderr []byte) bool {
+	s := string(stderr)
+	return strings.Contains(s, "does not provide attribute") &&
+		strings.Contains(s, "devShell")
 }
 
 // devEnvDenylist holds variable names that must never enter the container:
