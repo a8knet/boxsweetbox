@@ -278,13 +278,17 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 
-	// exec and stop take a container ID only: no local flags at all
+	// exec and stop take a container ID only: no local flags at all,
+	// and both complete container IDs
 	for _, sub := range []string{"exec", "stop"} {
 		subCmd := findSub(t, boxCmd, sub)
 		for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
 			if subCmd.Flags().Lookup(flag) != nil {
 				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
 			}
+		}
+		if subCmd.ValidArgsFunction == nil {
+			t.Errorf("%s missing ValidArgsFunction for container ID completion", sub)
 		}
 	}
 

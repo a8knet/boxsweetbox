@@ -9,6 +9,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"bsb/internal/inner"
+	"bsb/internal/meta"
+	"bsb/internal/podman"
 	"bsb/internal/spec"
 )
 
@@ -152,10 +154,11 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 
 func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:   "stop <container-id>",
-		Short: "Remove the container with the given ID",
-		Long:  "Remove the container with the given ID, as printed by start and listed by ls.",
-		Args:  usageArgs(cobra.ExactArgs(1)),
+		Use:               "stop <container-id>",
+		Short:             "Remove the container with the given ID",
+		Long:              "Remove the container with the given ID, as printed by start and listed by ls.",
+		Args:              usageArgs(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeContainerIDs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
@@ -165,13 +168,52 @@ func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	}
 }
 
+// parseContainerCompletions turns podman container ls output (name, meta
+// JSON, status, TAB-separated) into completion candidates. The project and
+// status form the description; containers without decodable meta get the
+// status alone. Malformed lines are skipped. TAB-splitting is safe because
+// json.Marshal never emits raw tabs or newlines.
+func parseContainerCompletions(out, toComplete string) []string {
+	var comps []string
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		name, metaJSON, status := parts[0], parts[1], parts[2]
+		if !strings.HasPrefix(name, toComplete) {
+			continue
+		}
+		desc := status
+		if m, err := meta.Decode(metaJSON); err == nil {
+			desc = m.Project + " (" + status + ")"
+		}
+		comps = append(comps, cobra.CompletionWithDesc(name, desc))
+	}
+	return comps
+}
+
+// completeContainerIDs completes the box's container IDs for exec and stop:
+// one podman call per invocation, silent empty result on failure (completion
+// must never error loudly).
+func completeContainerIDs(box string) cobra.CompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		out, err := podman.Query(podman.ListArgs("box="+box, "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}")...)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		return parseContainerCompletions(out, toComplete), cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
 func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "exec <container-id>",
 		Short: "Attach to the running container",
 		Long: "Attach to the running container with the given ID, as printed by start and listed by ls; " +
 			"fails if it is not running. The working dir comes from the container's meta label.",
-		Args: usageArgs(cobra.ExactArgs(1)),
+		Args:              usageArgs(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeContainerIDs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err

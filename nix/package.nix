@@ -34,9 +34,10 @@ buildGoModule {
   nativeBuildInputs = [ installShellFiles ];
 
   postInstall = ''
+    # fish and zsh render completion descriptions; bash keeps them off
     "$out/bin/${pname}" completion bash --no-descriptions > bsb.bash
-    "$out/bin/${pname}" completion zsh --no-descriptions > bsb.zsh
-    "$out/bin/${pname}" completion fish --no-descriptions > bsb.fish
+    "$out/bin/${pname}" completion zsh > bsb.zsh
+    "$out/bin/${pname}" completion fish > bsb.fish
     installShellCompletion --cmd ${pname} bsb.bash bsb.zsh bsb.fish
   '';
 

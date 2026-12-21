@@ -123,3 +123,40 @@ bsb-vibe-old-c0ffee00
 		t.Errorf("renderLs printed a packages line for an empty list:\n%s", buf.String())
 	}
 }
+
+func TestParseContainerCompletions(t *testing.T) {
+	metaJSON, err := meta.Encode(meta.Meta{
+		Version: meta.Version,
+		Project: "/home/u/proj",
+		Mounts:  []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := "bsb-vibe-proj-a1b2c3d4\t" + metaJSON + "\tUp 2 hours\n" +
+		"bsb-vibe-old-c0ffee00\t<no value>\tExited (0) 3 days ago\n" +
+		"garbage line without tabs\n"
+
+	// both containers: the first with project+status, the second status-only
+	comps := parseContainerCompletions(out, "")
+	if len(comps) != 2 {
+		t.Fatalf("got %d completions, want 2: %v", len(comps), comps)
+	}
+	if want := "bsb-vibe-proj-a1b2c3d4\t/home/u/proj (Up 2 hours)"; comps[0] != want {
+		t.Errorf("comps[0] = %q, want %q", comps[0], want)
+	}
+	if want := "bsb-vibe-old-c0ffee00\tExited (0) 3 days ago"; comps[1] != want {
+		t.Errorf("comps[1] = %q, want %q", comps[1], want)
+	}
+
+	// prefix filter
+	comps = parseContainerCompletions(out, "bsb-vibe-old")
+	if len(comps) != 1 || !strings.HasPrefix(comps[0], "bsb-vibe-old") {
+		t.Errorf("prefix filter = %v, want only the old container", comps)
+	}
+
+	// empty output completes nothing
+	if comps := parseContainerCompletions("", ""); len(comps) != 0 {
+		t.Errorf("empty output = %v, want no completions", comps)
+	}
+}
