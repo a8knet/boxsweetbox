@@ -20,6 +20,8 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
+          env.CGO_ENABLED = "0";
+
           packages = with pkgs; [
             git
             go
