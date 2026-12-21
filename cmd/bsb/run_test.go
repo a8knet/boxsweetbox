@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"bsb/internal/meta"
+	"bsb/internal/naming"
+	"bsb/internal/spec"
 )
 
 func TestMatchContainerID(t *testing.T) {
@@ -197,5 +201,127 @@ func TestPhaseRunsFn(t *testing.T) {
 	(&runner{}).phase("test step", func() { ran = true })
 	if !ran {
 		t.Error("phase did not run fn")
+	}
+}
+
+func TestSelectDevShellDirs(t *testing.T) {
+	root := t.TempDir()
+	paths := []string{
+		filepath.Join(root, "primary"),
+		filepath.Join(root, "secondary"),
+		filepath.Join(root, "tertiary"),
+		filepath.Join(root, "outside"),
+	}
+	for _, dir := range paths {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical := func(dir string) string {
+		t.Helper()
+		real := naming.Realpath(dir)
+		if real == "" {
+			t.Fatalf("cannot resolve test dir %q", dir)
+		}
+		return real
+	}
+	primary := canonical(paths[0])
+	secondary := canonical(paths[1])
+	tertiary := canonical(paths[2])
+	// Deliberately unsorted: selection must not depend on mount list order.
+	projects := []string{secondary, primary, tertiary}
+
+	cases := []struct {
+		name     string
+		selected []string
+		want     []string
+		wantErr  bool
+	}{
+		{
+			name: "primary only",
+			want: []string{primary},
+		},
+		{
+			name:     "secondary opt in",
+			selected: []string{paths[1]},
+			want:     []string{primary, secondary},
+		},
+		{
+			name:     "flag order and duplicates",
+			selected: []string{paths[2], paths[1], paths[2], paths[0]},
+			want:     []string{primary, tertiary, secondary},
+		},
+		{
+			name:     "missing dir",
+			selected: []string{filepath.Join(root, "missing")},
+			wantErr:  true,
+		},
+		{
+			name:     "dir outside start set",
+			selected: []string{paths[3]},
+			wantErr:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := selectDevShellDirs(primary, projects, tc.selected)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("selectDevShellDirs() = %v, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("selectDevShellDirs() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDevShellDefaultNoFallback(t *testing.T) {
+	root := t.TempDir()
+	primary := filepath.Join(root, "primary")
+	secondary := filepath.Join(root, "secondary")
+	for _, dir := range []string{primary, secondary} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The secondary flake must never be evaluated by default. An empty PATH
+	// makes that accidental evaluation fail without requiring nix in tests.
+	if err := os.WriteFile(filepath.Join(secondary, "flake.nix"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	primary = naming.Realpath(primary)
+	secondary = naming.Realpath(secondary)
+	t.Setenv("PATH", t.TempDir())
+
+	selected, err := selectDevShellDirs(primary, []string{primary, secondary}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{primary}; !slices.Equal(selected, want) {
+		t.Fatalf("selected devShell dirs = %v, want %v", selected, want)
+	}
+	path, env, err := resolveDevShells(prog, spec.Spec{}, selected, &runner{out: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatalf("default resolution evaluated a secondary devShell: %v", err)
+	}
+	if len(path) != 0 || len(env) != 0 {
+		t.Errorf("default resolution = path %v, env %v, want both empty", path, env)
+	}
+}
+
+func TestMergeDevEnv(t *testing.T) {
+	seen := map[string]bool{}
+	env := mergeDevEnv([]string{}, seen, []string{"SHARED=primary", "PRIMARY=1"})
+	env = mergeDevEnv(env, seen, []string{"ORDER=third", "SHARED=third", "THIRD=1"})
+	env = mergeDevEnv(env, seen, []string{"ORDER=second", "SHARED=second", "SECOND=1"})
+	want := []string{"SHARED=primary", "PRIMARY=1", "ORDER=third", "THIRD=1", "SECOND=1"}
+	if !slices.Equal(env, want) {
+		t.Errorf("mergeDevEnv() = %v, want %v", env, want)
 	}
 }

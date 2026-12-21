@@ -126,12 +126,14 @@ func newBoxCmd(box string, dryRun, verbose *bool) *cobra.Command {
 }
 
 func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
-	var roBinds, unsafeBinds, packages []string
+	var roBinds, unsafeBinds, packages, devShells []string
 
 	cmd := &cobra.Command{
 		Use:   "start [dir...]",
 		Short: "Create (if needed) and start the box container, without attaching",
 		Long: "Create (if needed) and start the box container for the given project dirs, without attaching. " +
+			"The first dir is the project and workdir; only its devShell is used by default. " +
+			"Additional dirs are plain mounts unless selected with --devshell. " +
 			"The container name is derived from the dirs, so the same dir set always lands in the same container. " +
 			"Prints the container ID on success; pass it to exec and stop. " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
@@ -143,12 +145,16 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return exitCodeErr(runStart(prog, box, s, args, roBinds, unsafeBinds, packages, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runStart(
+				prog, box, s, args, roBinds, unsafeBinds, packages, devShells,
+				*dryRun, *verbose, cmd.OutOrStdout(),
+			))
 		},
 	}
 	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only (repeatable)")
 	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
 	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable)")
+	cmd.Flags().StringArrayVar(&devShells, "devshell", nil, "include devShell env and packages from a mounted dir (repeatable)")
 	return cmd
 }
 

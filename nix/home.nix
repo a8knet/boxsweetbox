@@ -126,8 +126,8 @@ let
       init = "${pkgs.catatonit}/bin/catatonit";
       sandboxPath = "${sandboxTools}/bin";
       # source path of the pinned nixpkgs (the one this system was built with),
-      # used by --package to resolve bare attr names and by --dev-shell to
-      # override each project flake's nixpkgs input at launch time
+      # used by --package to resolve bare attr names and by --devshell to
+      # override nixpkgs inputs of selected project flakes at launch time
       nixpkgsPath = pkgs.path;
       mountsRO = box.roBinds;
       mountsRW = sharedBinds homeDirectory ++ box.binds;

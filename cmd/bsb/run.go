@@ -318,7 +318,7 @@ func runExec(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 	return r.run(podman.ExecArgs(name, m.Project, stdoutIsTTY(), self)...)
 }
 
-func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages []string, dryRun, verbose bool, out io.Writer) int {
+func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
 	if err != nil {
@@ -334,6 +334,11 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		return 2
 	}
 	if err := podman.CheckBlockedProjects(projects, unsafe, os.Getenv("HOME"), os.Getenv("XDG_CONFIG_HOME")); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 2
+	}
+	selectedDevShells, err := selectDevShellDirs(project, projects, devShells)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 2
 	}
@@ -372,7 +377,7 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
 	}
-	devPath, devEnv, err := resolveDevShells(prog, s, projects, r)
+	devPath, devEnv, err := resolveDevShells(prog, s, selectedDevShells, r)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
@@ -407,8 +412,15 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 	// CLI extras and the devShell env only take effect when the container is
 	// (re)created; starting an already running one would silently drop them
 	devApplied := len(devPath) > 0 || len(devEnv) > 0
-	if !start && (len(roBinds) > 0 || len(unsafeBinds) > 0 || len(packages) > 0 || devApplied) {
-		fmt.Fprintf(os.Stderr, "%s: warning: --ro-bind/--unsafe-bind/--package and the devShell env only apply when the container is created; %s is already running, stop it first with: %s %s stop %s\n", prog, name, prog, box, strings.Join(dirs, " "))
+	hasCreateOnlyExtras := len(roBinds) > 0 ||
+		len(unsafeBinds) > 0 ||
+		len(packages) > 0 ||
+		len(devShells) > 0 ||
+		devApplied
+	if !start && hasCreateOnlyExtras {
+		fmt.Fprintf(os.Stderr, "%s: warning: --ro-bind/--unsafe-bind/--package/--devshell and the devShell env only apply when the container is created; "+
+			"%s is already running, stop it first with: %s %s stop %s\n",
+			prog, name, prog, box, strings.Join(dirs, " "))
 	}
 
 	if start {
@@ -489,14 +501,55 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 	return extra, nil
 }
 
-// resolveDevShells merges the nix devShell environments of all project dirs
-// that have a flake.nix. The first project wins on conflicting variables; a
-// dir whose flake has no devShell (or fails to evaluate) is warned about and
-// skipped - it stays a plain bind. Each flake's nixpkgs input is overridden
-// with the spec's pinned (system) nixpkgs so no fresh nixpkgs is fetched.
-func resolveDevShells(prog string, s spec.Spec, projects []string, r *runner) (path, env []string, err error) {
-	seen := map[string]bool{}
+// selectDevShellDirs returns the primary dir followed by explicitly selected
+// secondary dirs in flag order. Selected dirs must be start dirs; duplicates,
+// including the primary, are ignored.
+func selectDevShellDirs(project string, projects, selected []string) ([]string, error) {
+	mounted := make(map[string]bool, len(projects))
 	for _, p := range projects {
+		mounted[p] = true
+	}
+	dirs := []string{project}
+	seen := map[string]bool{project: true}
+	for _, dir := range selected {
+		real := naming.Realpath(dir)
+		if real == "" {
+			return nil, fmt.Errorf("%w: cannot resolve --devshell dir %q", naming.ErrUsage, dir)
+		}
+		if !mounted[real] {
+			return nil, fmt.Errorf("%w: --devshell dir %q is not one of the start dirs", naming.ErrUsage, dir)
+		}
+		if seen[real] {
+			continue
+		}
+		seen[real] = true
+		dirs = append(dirs, real)
+	}
+	return dirs, nil
+}
+
+// mergeDevEnv appends variables not already seen, so the first devShell wins
+// conflicts while later shells still contribute new variables.
+func mergeDevEnv(env []string, seen map[string]bool, additional []string) []string {
+	for _, kv := range additional {
+		k, _, _ := strings.Cut(kv, "=")
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		env = append(env, kv)
+	}
+	return env
+}
+
+// resolveDevShells merges the nix devShell environments of the selected dirs
+// in order. The first dir wins on conflicting variables; a dir whose flake has
+// no devShell (or fails to evaluate) is warned about and skipped - it stays a
+// plain bind. Each flake's nixpkgs input is overridden with the spec's pinned
+// (system) nixpkgs so no fresh nixpkgs is fetched.
+func resolveDevShells(prog string, s spec.Spec, dirs []string, r *runner) (path, env []string, err error) {
+	seen := map[string]bool{}
+	for _, p := range dirs {
 		if p == "" {
 			continue
 		}
@@ -535,14 +588,7 @@ func resolveDevShells(prog string, s spec.Spec, projects []string, r *runner) (p
 			continue
 		}
 		path = append(path, dp...)
-		for _, kv := range de {
-			k, _, _ := strings.Cut(kv, "=")
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			env = append(env, kv)
-		}
+		env = mergeDevEnv(env, seen, de)
 	}
 	return path, env, nil
 }

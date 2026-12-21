@@ -106,6 +106,7 @@ func TestUsageErrors(t *testing.T) {
 		{"ls takes no dirs", []string{box, "ls", "/a"}},
 		{"unknown flag", []string{box, "ls", "--bogus"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
+		{"devshell not scoped to exec", []string{box, "exec", "someid", "--devshell", "/a"}},
 		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
 		{"exec needs an ID", []string{box, "exec"}},
 		{"exec takes exactly one ID", []string{box, "exec", "a", "b"}},
@@ -186,6 +187,12 @@ func TestHelp(t *testing.T) {
 	out, err = execRoot(t, box, "start", "--help")
 	if err != nil {
 		t.Fatalf("bsb %s start --help: %v", box, err)
+	}
+	normalized := strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"--devshell", "only its devShell is used by default", "Additional dirs are plain mounts"} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("start help missing %q:\n%s", want, out)
+		}
 	}
 	assertLineWidth(t, out, 100)
 }
@@ -272,7 +279,7 @@ func TestFlagScoping(t *testing.T) {
 	}
 
 	startCmd := findSub(t, boxCmd, "start")
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
 		if startCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("start missing flag --%s", flag)
 		}
@@ -282,7 +289,7 @@ func TestFlagScoping(t *testing.T) {
 	// and both complete container IDs
 	for _, sub := range []string{"exec", "stop"} {
 		subCmd := findSub(t, boxCmd, sub)
-		for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
 			if subCmd.Flags().Lookup(flag) != nil {
 				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
 			}
@@ -293,7 +300,7 @@ func TestFlagScoping(t *testing.T) {
 	}
 
 	lsCmd := findSub(t, boxCmd, "ls")
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package"} {
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
 		if lsCmd.Flags().Lookup(flag) != nil {
 			t.Errorf("ls unexpectedly has flag --%s", flag)
 		}
