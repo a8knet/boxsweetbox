@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -168,31 +167,40 @@ func runStopAll(prog string, dryRun, verbose bool, out io.Writer) int {
 	return 0
 }
 
-// inspectedContainer is the subset of podman inspect JSON output bsb
-// needs: the container name and its labels.
-type inspectedContainer struct {
-	Name   string `json:"Name"`
-	Config struct {
-		Labels map[string]string `json:"Labels"`
-	} `json:"Config"`
+// psMetaFormat is the shared podman ps format for container meta: name,
+// bsb.meta label JSON, status, TAB-separated. Status comes last and is
+// never empty, so the TrimSpace in podman.Query cannot eat a structural
+// tab; the meta JSON never contains raw tabs or newlines (json.Marshal
+// escapes them), so TAB-splitting is unambiguous.
+const psMetaFormat = "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}"
+
+// psRows splits TAB-separated podman ps output into rows of exactly fields
+// columns, skipping malformed lines. The format string's literal tabs
+// guarantee the column count even for empty values.
+func psRows(out string, fields int) [][]string {
+	var rows [][]string
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(line, "\t", fields)
+		if len(parts) != fields {
+			continue
+		}
+		rows = append(rows, parts)
+	}
+	return rows
 }
 
-// inspectMetas parses podman inspect JSON output into the decodable meta
-// of each container, keyed by name (podman may prefix names with "/").
-// Containers without a decodable bsb.meta label are absent from the map.
-func inspectMetas(raw string) (map[string]meta.Meta, error) {
-	var inspected []inspectedContainer
-	if err := json.Unmarshal([]byte(raw), &inspected); err != nil {
-		return nil, fmt.Errorf("cannot parse podman inspect output: %w", err)
-	}
-	metas := make(map[string]meta.Meta, len(inspected))
-	for _, c := range inspected {
-		name := strings.TrimPrefix(c.Name, "/")
-		if m, err := meta.Decode(c.Config.Labels[meta.Label]); err == nil {
-			metas[name] = m
+// lsMetas parses one podman container ls call in psMetaFormat into the
+// container names in output order and their decodable metas. Containers
+// without usable meta are absent from the map but keep their name.
+func lsMetas(out string) (names []string, metas map[string]meta.Meta) {
+	metas = map[string]meta.Meta{}
+	for _, row := range psRows(out, 3) {
+		names = append(names, row[0])
+		if m, err := meta.Decode(row[1]); err == nil {
+			metas[row[0]] = m
 		}
 	}
-	return metas, nil
+	return names, metas
 }
 
 // renderLs writes one block per container: the ID, then the meta payload
@@ -221,29 +229,17 @@ func renderLs(out io.Writer, names []string, metas map[string]meta.Meta) {
 }
 
 // runLs lists the box's started containers with their meta: ID, project,
-// mounts with modes and packages from the bsb.meta label.
+// mounts with modes and packages from the bsb.meta label, all from one
+// podman call.
 func runLs(prog, box string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	names, err := r.query(podman.ListArgs("box="+box, "{{.Names}}")...)
+	raw, err := r.query(podman.ListArgs("box="+box, psMetaFormat)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 1
 	}
-	list := strings.Fields(names)
-	if len(list) == 0 {
-		return 0
-	}
-	raw, err := r.query(podman.InspectArgs(list...)...)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
-	}
-	metas, err := inspectMetas(raw)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
-	}
-	renderLs(out, list, metas)
+	names, metas := lsMetas(raw)
+	renderLs(out, names, metas)
 	return 0
 }
 

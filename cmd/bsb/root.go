@@ -168,19 +168,13 @@ func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	}
 }
 
-// parseContainerCompletions turns podman container ls output (name, meta
-// JSON, status, TAB-separated) into completion candidates. The project and
-// status form the description; containers without decodable meta get the
-// status alone. Malformed lines are skipped. TAB-splitting is safe because
-// json.Marshal never emits raw tabs or newlines.
+// parseContainerCompletions turns podman container ls output in
+// psMetaFormat into completion candidates. The project and status form the
+// description; containers without decodable meta get the status alone.
 func parseContainerCompletions(out, toComplete string) []string {
 	var comps []string
-	for _, line := range strings.Split(out, "\n") {
-		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		name, metaJSON, status := parts[0], parts[1], parts[2]
+	for _, row := range psRows(out, 3) {
+		name, metaJSON, status := row[0], row[1], row[2]
 		if !strings.HasPrefix(name, toComplete) {
 			continue
 		}
@@ -198,7 +192,7 @@ func parseContainerCompletions(out, toComplete string) []string {
 // must never error loudly).
 func completeContainerIDs(box string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		out, err := podman.Query(podman.ListArgs("box="+box, "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}")...)
+		out, err := podman.Query(podman.ListArgs("box="+box, psMetaFormat)...)
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}

@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,39 +49,41 @@ func TestMatchContainerID(t *testing.T) {
 	}
 }
 
-func TestInspectMetas(t *testing.T) {
+func TestLsMetas(t *testing.T) {
 	metaJSON, err := meta.Encode(meta.Meta{
-		Version:  meta.Version,
-		Project:  "/home/u/proj",
-		Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
-		Packages: []string{"curl"},
+		Version: meta.Version,
+		Project: "/home/u/proj",
+		Mounts:  []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// one decodable meta (name with a leading slash, as podman may
-	// prefix), one container without the label, one with corrupt JSON
-	raw := fmt.Sprintf(`[
-		{"Name": "/bsb-vibe-proj-a1b2c3d4", "Config": {"Labels": {"app": "bsb", "bsb.meta": %q}}},
-		{"Name": "bsb-vibe-old-c0ffee00", "Config": {"Labels": {}}},
-		{"Name": "bsb-vibe-bad-deadbeef", "Config": {"Labels": {"bsb.meta": "not json"}}}
-	]`, metaJSON)
-	metas, err := inspectMetas(raw)
-	if err != nil {
-		t.Fatal(err)
+	// one decodable meta, one container without the label, one malformed
+	// line; names keep the output order
+	out := "bsb-vibe-proj-a1b2c3d4\t" + metaJSON + "\tUp 2 hours\n" +
+		"bsb-vibe-old-c0ffee00\t<no value>\tExited (0) 3 days ago\n" +
+		"garbage line without tabs\n"
+	names, metas := lsMetas(out)
+	if want := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-old-c0ffee00"}; !slices.Equal(names, want) {
+		t.Errorf("names = %v, want %v", names, want)
 	}
 	if len(metas) != 1 {
-		t.Fatalf("inspectMetas returned %d metas, want 1 (only the decodable one): %v", len(metas), metas)
+		t.Fatalf("metas has %d entries, want 1: %v", len(metas), metas)
 	}
-	m, ok := metas["bsb-vibe-proj-a1b2c3d4"]
-	if !ok {
-		t.Fatalf("meta for the slashed name missing (leading / not trimmed?): %v", metas)
-	}
-	if m.Project != "/home/u/proj" || len(m.Packages) != 1 || m.Packages[0] != "curl" {
+	if m := metas["bsb-vibe-proj-a1b2c3d4"]; m.Project != "/home/u/proj" {
 		t.Errorf("meta = %+v", m)
 	}
-	if _, err := inspectMetas("not json"); err == nil {
-		t.Errorf("inspectMetas(not json) succeeded, want error")
+
+	// an empty label value still yields the name: the literal tabs are
+	// interior (status last), so TrimSpace in podman.Query cannot eat them
+	names, metas = lsMetas("bsb-vibe-empty-deadbeef\t\tCreated\n")
+	if len(names) != 1 || len(metas) != 0 {
+		t.Errorf("empty label: names=%v metas=%v, want the name kept and no meta", names, metas)
+	}
+
+	// empty output lists nothing
+	if names, metas := lsMetas(""); len(names) != 0 || len(metas) != 0 {
+		t.Errorf("empty output: names=%v metas=%v", names, metas)
 	}
 }
 
