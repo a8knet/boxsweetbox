@@ -40,11 +40,13 @@ func exitCodeErr(code int) error {
 // execute runs the command tree through fang: styled, width-capped help
 // and errors with color profile detection, plus --version. Completions
 // stay cobra's built-in command (fang's default keeps it), which
-// nix/package.nix postInstall invokes at build time.
+// nix/package.nix postInstall invokes at build time. The ANSI color scheme
+// follows the terminal theme instead of hardcoded truecolor.
 func execute(root *cobra.Command) error {
 	return fang.Execute(context.Background(), root,
 		fang.WithVersion(version),
 		fang.WithErrorHandler(errorHandler),
+		fang.WithColorSchemeFunc(fang.AnsiColorScheme),
 	)
 }
 
