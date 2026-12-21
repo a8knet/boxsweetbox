@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"bsb/internal/meta"
 	"bsb/internal/naming"
@@ -101,6 +103,33 @@ func printBlock(w io.Writer, args []string) {
 func stdoutIsTTY() bool {
 	fi, err := os.Stdout.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+var stderrIsTTY = sync.OnceValue(func() bool {
+	fi, err := os.Stderr.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+})
+
+// phaseTo runs fn with progress feedback on w when progress is set:
+// "bsb: <msg>..." while running, updated in place via carriage return to
+// "bsb: <msg>... Ns" (integer seconds) when done - the done line is always
+// longer, so the update leaves no residue. Without progress fn just runs:
+// pipes, CI, verbose and dry-run modes already give command-level feedback.
+func phaseTo(w io.Writer, progress bool, msg string, fn func()) {
+	if !progress {
+		fn()
+		return
+	}
+	fmt.Fprintf(w, "%s: %s...", prog, msg)
+	start := time.Now()
+	fn()
+	fmt.Fprintf(w, "\r%s: %s... %ds\n", prog, msg, int(time.Since(start).Seconds()))
+}
+
+// phase runs fn with progress feedback on stderr, unless verbose or
+// dry-run mode already prints every command, or stderr is not a terminal.
+func (r *runner) phase(msg string, fn func()) {
+	phaseTo(os.Stderr, !r.verbose && !r.dryRun && stderrIsTTY(), msg, fn)
 }
 
 // matchContainerID finds the unique container among names matching id: an
@@ -355,7 +384,11 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 	r.silent(podman.PruneArgs()...)
 
 	if _, err := r.query(podman.ImageExistsArgs(s.Image)...); err != nil {
-		if code := r.loadImage(s.ImageStream); code != 0 {
+		var code int
+		r.phase("loading image "+s.Image, func() {
+			code = r.loadImage(s.ImageStream)
+		})
+		if code != 0 {
 			return code
 		}
 	}
@@ -394,7 +427,11 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		}
 		mounts = append(mounts, podman.ExtraROMounts(roBinds)...)
 		mounts = append(mounts, podman.UnsafeMounts(unsafeBinds)...)
-		if code := r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...); code != 0 {
+		var code int
+		r.phase("starting container "+name, func() {
+			code = r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...)
+		})
+		if code != 0 {
 			return code
 		}
 	}
@@ -427,9 +464,13 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 		} else if r.verbose {
 			fmt.Fprintln(os.Stderr, line)
 		}
-		outs, err := nix.Resolve(ref)
-		if err != nil {
-			return nil, fmt.Errorf("%w (hint: --package takes a top-level nixpkgs attr name, e.g. --package systemd)", err)
+		var outs []string
+		var resolveErr error
+		r.phase("realizing package "+name, func() {
+			outs, resolveErr = nix.Resolve(ref)
+		})
+		if resolveErr != nil {
+			return nil, fmt.Errorf("%w (hint: --package takes a top-level nixpkgs attr name, e.g. --package systemd)", resolveErr)
 		}
 		// multi-output packages (systemd) keep binaries in the "out" output,
 		// which is not necessarily first: take every output that has a bin
@@ -469,7 +510,11 @@ func resolveDevShells(prog string, s spec.Spec, projects []string, r *runner) (p
 		} else if r.verbose {
 			fmt.Fprintln(os.Stderr, line)
 		}
-		data, nixStderr, resolveErr := nix.PrintDevEnv(p, s.NixpkgsPath)
+		var data, nixStderr []byte
+		var resolveErr error
+		r.phase("resolving devShell of "+p, func() {
+			data, nixStderr, resolveErr = nix.PrintDevEnv(p, s.NixpkgsPath)
+		})
 		if resolveErr != nil {
 			if errors.Is(resolveErr, exec.ErrNotFound) {
 				return nil, nil, resolveErr

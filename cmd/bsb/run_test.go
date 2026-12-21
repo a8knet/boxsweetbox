@@ -162,3 +162,40 @@ func TestParseContainerCompletions(t *testing.T) {
 		t.Errorf("empty output = %v, want no completions", comps)
 	}
 }
+
+func TestPhaseTo(t *testing.T) {
+	// without progress fn just runs and nothing is written
+	var buf bytes.Buffer
+	ran := false
+	phaseTo(&buf, false, "test step", func() { ran = true })
+	if !ran {
+		t.Error("phaseTo did not run fn")
+	}
+	if buf.Len() != 0 {
+		t.Errorf("phaseTo without progress wrote %q", buf.String())
+	}
+
+	// with progress: in-progress line, then an in-place done update
+	// carrying the elapsed seconds
+	buf.Reset()
+	phaseTo(&buf, true, "test step", func() {})
+	out := buf.String()
+	if !strings.HasPrefix(out, "bsb: test step...") {
+		t.Errorf("phaseTo output = %q, want the in-progress line first", out)
+	}
+	if !strings.Contains(out, "\rbsb: test step... ") {
+		t.Errorf("phaseTo output = %q, want the in-place done update", out)
+	}
+	if !strings.HasSuffix(out, "s\n") {
+		t.Errorf("phaseTo output = %q, want the done line ending in seconds", out)
+	}
+}
+
+func TestPhaseRunsFn(t *testing.T) {
+	// in the non-TTY test environment runner.phase runs fn directly
+	ran := false
+	(&runner{}).phase("test step", func() { ran = true })
+	if !ran {
+		t.Error("phase did not run fn")
+	}
+}
