@@ -59,8 +59,8 @@ let
     "COLORTERM"
     "LANG"
     "SHELL"
-    # passed explicitly via the envFile box option, see below
-    "APP_NAME"
+    # resolved from the spec app name, not the host environment
+    "BSB_APP"
   ];
 
   # renders the embedded spec of one box; all box-specific data lives here,

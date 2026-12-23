@@ -272,14 +272,14 @@ func TestEnvArgsSandboxPathPrependsPATH(t *testing.T) {
 	s := spec.Spec{
 		AppName:     "opencode",
 		SandboxPath: "/nix/store/abc-tools/bin",
-		EnvPass:     []string{"PATH", "HOME", "APP_NAME"},
+		EnvPass:     []string{"PATH", "HOME", "BSB_APP"},
 	}
 	environ := []string{"PATH=/usr/bin:/bin", "HOME=/home/u"}
 	got, err := EnvArgs(s, environ, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"PATH=/nix/store/abc-tools/bin:/usr/bin:/bin", "HOME", "APP_NAME=opencode"}
+	want := []string{"PATH=/nix/store/abc-tools/bin:/usr/bin:/bin", "HOME", "BSB_APP=opencode"}
 	if !slices.Equal(got, want) {
 		t.Errorf("EnvArgs = %q, want %q", got, want)
 	}

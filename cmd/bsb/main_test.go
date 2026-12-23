@@ -18,12 +18,12 @@ func TestMain(m *testing.M) {
 }
 
 // Helpers podman spawns inherit the podman process env, not the container
-// -e env, so APP_NAME must be in the launcher's own env to reach them.
+// -e env, so BSB_APP must be in the launcher's own env to reach them.
 func TestExportAppName(t *testing.T) {
-	t.Setenv("APP_NAME", "stale")
+	t.Setenv("BSB_APP", "stale")
 	exportAppName(spec.Spec{AppName: "opencode"})
-	if got := os.Getenv("APP_NAME"); got != "opencode" {
-		t.Fatalf("APP_NAME = %q, want %q", got, "opencode")
+	if got := os.Getenv("BSB_APP"); got != "opencode" {
+		t.Fatalf("BSB_APP = %q, want %q", got, "opencode")
 	}
 }
 

@@ -16,10 +16,10 @@ import (
 // file contributes explicit KEY=VALUE entries. Two names resolve from the
 // spec instead of the host env: PATH gets sandboxPath prepended so the tool
 // set resolves inside the container for every podman exec, not just the
-// interactive --inner shell, and APP_NAME comes from appName so the
+// interactive --inner shell, and BSB_APP comes from appName so the
 // container process carries it. Helpers podman spawns (e.g. the pasta netns
 // helper) inherit the podman process env, not the container -e env, so the
-// launcher exports APP_NAME itself (cmd/bsb exportAppName) to reach them.
+// launcher exports BSB_APP itself (cmd/bsb exportAppName) to reach them.
 // extraPath holds extra bin dirs (from --package) inserted between
 // sandboxPath and the host PATH.
 func EnvArgs(s spec.Spec, environ, extraPath []string) ([]string, error) {
@@ -38,8 +38,8 @@ func EnvArgs(s spec.Spec, environ, extraPath []string) ([]string, error) {
 		case name == "PATH" && s.SandboxPath != "":
 			prefix := append([]string{s.SandboxPath}, extraPath...)
 			args = append(args, "PATH="+strings.Join(prefix, ":")+":"+values["PATH"])
-		case name == "APP_NAME":
-			args = append(args, "APP_NAME="+s.AppName)
+		case name == "BSB_APP":
+			args = append(args, "BSB_APP="+s.AppName)
 		default:
 			args = append(args, name)
 		}

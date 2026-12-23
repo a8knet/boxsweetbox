@@ -296,5 +296,5 @@ func loadSpec(box string) (spec.Spec, error) {
 // process env, not the container -e env, so the variable must be exported
 // here to reach them.
 func exportAppName(s spec.Spec) {
-	os.Setenv("APP_NAME", s.AppName)
+	os.Setenv("BSB_APP", s.AppName)
 }

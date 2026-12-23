@@ -118,7 +118,7 @@ var devEnvDenylist = map[string]bool{
 	"BASH":                true,
 	"CONFIG_SHELL":        true,
 	"TERM":                true,
-	"APP_NAME":            true,
+	"BSB_APP":             true,
 	"XDG_RUNTIME_DIR":     true,
 	"SHELL_PROMPT_SUFFIX": true,
 	"TMP":                 true,

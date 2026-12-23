@@ -27,7 +27,7 @@
     "COLORTERM",
     "LANG",
     "SHELL",
-    "APP_NAME"
+    "BSB_APP"
   ],
   "envPrefixes": [
     "BSB_*"
