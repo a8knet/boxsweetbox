@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"charm.land/fang/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/spf13/cobra"
 )
 
@@ -40,14 +41,25 @@ func exitCodeErr(code int) error {
 // execute runs the command tree through fang: styled, width-capped help
 // and errors with color profile detection, plus --version. Completions
 // stay cobra's built-in command (fang's default keeps it), which
-// nix/package.nix postInstall invokes at build time. The ANSI color scheme
-// follows the terminal theme instead of hardcoded truecolor.
+// nix/package.nix postInstall invokes at build time. Body text uses the
+// terminal default foreground instead of a detected light/dark color.
 func execute(root *cobra.Command) error {
 	return fang.Execute(context.Background(), root,
 		fang.WithVersion(version),
 		fang.WithErrorHandler(errorHandler),
-		fang.WithColorSchemeFunc(fang.AnsiColorScheme),
+		fang.WithColorSchemeFunc(colorScheme),
 	)
+}
+
+// TODO: Revisit the fang OSC 11/DA1 probe; upstream tracking:
+// https://github.com/charmbracelet/fang/issues/104
+func colorScheme(c lipgloss.LightDarkFunc) fang.ColorScheme {
+	scheme := fang.AnsiColorScheme(c)
+	scheme.Base = lipgloss.NoColor{}
+	scheme.Description = lipgloss.NoColor{}
+	scheme.Argument = lipgloss.NoColor{}
+	scheme.Comment = lipgloss.NoColor{}
+	return scheme
 }
 
 // errorHandler lets fang print errors, except exitError: those commands

@@ -197,6 +197,27 @@ func TestHelp(t *testing.T) {
 	assertLineWidth(t, out, 100)
 }
 
+func TestHelpBodyTextUsesTerminalForeground(t *testing.T) {
+	// TestMain disables color globally; re-enable it for this regression case.
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("CLICOLOR_FORCE", "1")
+
+	out, err := execRoot(t, testBox(t), "start", "--help")
+	if err != nil {
+		t.Fatalf("start help: %v", err)
+	}
+	for _, unwanted := range []string{"\x1b[37m", "\x1b[97m"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("help contains white body-text sequence %q", unwanted)
+		}
+	}
+	for _, wanted := range []string{"\x1b[1;34m", "\x1b[35m"} {
+		if !strings.Contains(out, wanted) {
+			t.Errorf("help lost accent sequence %q", wanted)
+		}
+	}
+}
+
 func TestVersion(t *testing.T) {
 	out, err := execRoot(t, "--version")
 	if err != nil {
