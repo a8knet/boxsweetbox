@@ -209,37 +209,36 @@ func (r *runner) phase(msg string, fn func()) {
 	phaseTo(r.errWriter(), progress, msg, fn)
 }
 
-// matchContainerID finds the unique container among names matching id: an
-// exact full-name match or a suffix match (the name ends with "-"+id, so
-// digest and slug-digest forms work too). Zero or multiple matches are
-// errors.
-func matchContainerID(names []string, id string) (string, error) {
+// matchContainerRef finds the unique container name matching ref: an exact
+// full-name match or a dash-aligned suffix match (the name ends with "-"+ref).
+// Zero or multiple matches are errors.
+func matchContainerRef(names []string, ref string) (string, error) {
 	var matches []string
 	for _, n := range names {
-		if n == id || strings.HasSuffix(n, "-"+id) {
+		if n == ref || strings.HasSuffix(n, "-"+ref) {
 			matches = append(matches, n)
 		}
 	}
 	switch len(matches) {
 	case 0:
-		return "", fmt.Errorf("no container matching %q", id)
+		return "", fmt.Errorf("no container matching %q", ref)
 	case 1:
 		return matches[0], nil
 	default:
-		return "", fmt.Errorf("ambiguous container ID %q, matches: %s", id, strings.Join(matches, ", "))
+		return "", fmt.Errorf("ambiguous ref %q, matches: %s", ref, strings.Join(matches, ", "))
 	}
 }
 
-// resolveContainerID lists the box's containers and resolves id to a full
+// resolveContainerRef lists the box's containers and resolves ref to a full
 // container name. Usage problems (no match, ambiguous) exit 2, podman
 // failures exit 1; messages are printed here like the other run helpers.
-func (r *runner) resolveContainerID(prog, box, id string) (string, int) {
+func (r *runner) resolveContainerRef(prog, box, ref string) (string, int) {
 	out, err := r.query(podman.ListArgs("box="+box, "{{.Names}}")...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return "", 1
 	}
-	name, err := matchContainerID(strings.Fields(out), id)
+	name, err := matchContainerRef(strings.Fields(out), ref)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v (box %s)\n", prog, err, box)
 		return "", 2
@@ -247,10 +246,10 @@ func (r *runner) resolveContainerID(prog, box, id string) (string, int) {
 	return name, 0
 }
 
-// resolveRunningContainer resolves id and verifies that the container is
+// resolveRunningContainer resolves ref and verifies that the container is
 // running, sharing the behavior needed by enter and exec.
-func (r *runner) resolveRunningContainer(prog, box, id string) (string, int) {
-	name, code := r.resolveContainerID(prog, box, id)
+func (r *runner) resolveRunningContainer(prog, box, ref string) (string, int) {
+	name, code := r.resolveContainerRef(prog, box, ref)
 	if code != 0 {
 		return "", code
 	}
@@ -266,10 +265,10 @@ func (r *runner) resolveRunningContainer(prog, box, id string) (string, int) {
 	return name, 0
 }
 
-// runDown removes the container resolved from the ID.
-func runDown(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runDown removes the container resolved from the ref.
+func runDown(prog, box, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	name, code := r.resolveContainerID(prog, box, id)
+	name, code := r.resolveContainerRef(prog, box, ref)
 	if code != 0 {
 		return code
 	}
@@ -522,10 +521,10 @@ func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Wri
 }
 
 // runEnter opens the default shell in the running container resolved from the
-// ID; the working dir comes from the container's bsb.meta label, written at up.
-func runEnter(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// ref; the working dir comes from the container's bsb.meta label, written at up.
+func runEnter(prog, box, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	name, code := r.resolveRunningContainer(prog, box, id)
+	name, code := r.resolveRunningContainer(prog, box, ref)
 	if code != 0 {
 		return code
 	}
@@ -548,14 +547,14 @@ func runEnter(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writ
 }
 
 // runExec runs an arbitrary command in the running container resolved from
-// the ID. Command arguments stay distinct and never pass through a shell.
-func runExec(prog, box, id string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// the ref. Command arguments stay distinct and never pass through a shell.
+func runExec(prog, box, ref string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runExecWithRunner(r, prog, box, id, command, interactive, tty)
+	return runExecWithRunner(r, prog, box, ref, command, interactive, tty)
 }
 
-func runExecWithRunner(r *runner, prog, box, id string, command []string, interactive, tty bool) int {
-	name, code := r.resolveRunningContainer(prog, box, id)
+func runExecWithRunner(r *runner, prog, box, ref string, command []string, interactive, tty bool) int {
+	name, code := r.resolveRunningContainer(prog, box, ref)
 	if code != 0 {
 		return code
 	}
@@ -768,8 +767,8 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 		}
 	}
 	if !r.dryRun.enabled() {
-		// The ID enter, exec, and down take, on both the created and the
-		// already-running path.
+		// The name printed here is accepted as a ref by enter, exec, and down,
+		// on both the created and already-running paths.
 		fmt.Fprintln(r.out, name)
 	}
 	return 0

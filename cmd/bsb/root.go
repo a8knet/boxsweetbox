@@ -18,7 +18,7 @@ import (
 var errUsage = errors.New("usage error")
 
 // unsafeBindUsage is the --unsafe-bind flag help (up only since the
-// container-ID workflow). Kept to one line: fang does not wrap flag
+// container-ref workflow). Kept to one line: fang does not wrap flag
 // descriptions, the blocklist details live in the up Long text.
 const unsafeBindUsage = "bind a host directory read-write, bypassing the blocklist"
 
@@ -163,6 +163,9 @@ func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return cmd
 }
 
+const containerRefHelp = "A ref is a full container name or any unique dash-aligned suffix within this box; " +
+	"podman hex IDs are not accepted."
+
 func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
 	var recreate bool
@@ -176,7 +179,8 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			"Additional dirs are plain mounts unless selected with --devshell. " +
 			"The container name derives from the first dir; other settings form a configuration revision. " +
 			"If an existing container has a different revision, up stops; rerun with --recreate to replace it. " +
-			"Prints the container ID on success; pass it to enter, exec, or down. " +
+			"Prints the container name on success; pass it as a ref to enter, exec, or down. " +
+			containerRefHelp + " " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
 			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
@@ -202,12 +206,12 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 
 func newDownCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:   "down <container-id>",
+		Use:   "down <ref>",
 		Short: "Force-remove the container",
-		Long: "Force-remove the container with the given ID, as printed by up and listed by ls. " +
+		Long: "Force-remove the container resolved from the given ref. " + containerRefHelp + " " +
 			"This permanently deletes its writable layer and metadata.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeContainerIDs(box),
+		ValidArgsFunction: completeContainerRefs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
@@ -236,10 +240,10 @@ func parseContainerCompletions(out, toComplete string) []string {
 	return comps
 }
 
-// completeContainerIDs completes the box's container IDs for down, enter, and exec:
+// completeContainerRefs completes the box's container refs for down, enter, and exec:
 // one podman call per invocation, silent empty result on failure (completion
 // must never error loudly).
-func completeContainerIDs(box string) cobra.CompletionFunc {
+func completeContainerRefs(box string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		out, err := podman.Query(podman.ListArgs("box="+box, psMetaFormat)...)
 		if err != nil {
@@ -249,10 +253,10 @@ func completeContainerIDs(box string) cobra.CompletionFunc {
 	}
 }
 
-// completeFirstContainerID completes only the container ID argument of exec;
+// completeFirstContainerRef completes only the ref argument of exec;
 // command names and their arguments must not receive container completions.
-func completeFirstContainerID(box string) cobra.CompletionFunc {
-	complete := completeContainerIDs(box)
+func completeFirstContainerRef(box string) cobra.CompletionFunc {
+	complete := completeContainerRefs(box)
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
 			return nil, cobra.ShellCompDirectiveDefault
@@ -263,13 +267,13 @@ func completeFirstContainerID(box string) cobra.CompletionFunc {
 
 func newEnterCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:   "enter <container-id>",
+		Use:   "enter <ref>",
 		Short: "Open an interactive shell",
-		Long: "Open the default interactive shell (fish) in the running container with the given ID, " +
-			"as printed by up and listed by ls; fails if it is not running. " +
+		Long: "Open the default interactive shell (fish) in the running container resolved from the given ref; " +
+			"fails if it is not running. " + containerRefHelp + " " +
 			"The working dir comes from the container's meta label.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeContainerIDs(box),
+		ValidArgsFunction: completeContainerRefs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
@@ -281,7 +285,7 @@ func newEnterCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 
 func splitExecArgs(args []string) (string, []string, error) {
 	if len(args) < 2 {
-		return "", nil, errors.New("exec requires a container ID and a command")
+		return "", nil, errors.New("exec requires a ref and a command")
 	}
 	command := args[1:]
 	if command[0] == "--" {
@@ -304,26 +308,26 @@ func validateExecArgs(_ *cobra.Command, args []string) error {
 func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var interactive, tty bool
 	cmd := &cobra.Command{
-		Use:   "exec <container-id> -- <command> [args...]",
+		Use:   "exec <ref> -- <command> [args...]",
 		Short: "Run a command in the container",
-		Long: "Run a command with its arguments in the running container with the given ID, " +
-			"as printed by up and listed by ls; fails if it is not running. " +
-			"The container's configured workdir applies. Bsb flags must precede the container ID; " +
+		Long: "Run a command with its arguments in the running container resolved from the given ref; " +
+			"fails if it is not running. " + containerRefHelp + " " +
+			"The container's configured workdir applies. Bsb flags must precede the ref; " +
 			"later arguments belong to the command. Use -- to separate the command explicitly.",
 		Args:              usageArgs(validateExecArgs),
-		ValidArgsFunction: completeFirstContainerID(box),
+		ValidArgsFunction: completeFirstContainerRef(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			id, command, err := splitExecArgs(args)
+			ref, command, err := splitExecArgs(args)
 			if err != nil {
 				return usageError{err}
 			}
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runExec(prog, box, id, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runExec(prog, box, ref, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
-	// Stop parsing bsb flags at the container ID so command flags such as
+	// Stop parsing bsb flags at the ref so command flags such as
 	// --dry-run and --help always reach the command, with or without a separator.
 	cmd.Flags().SetInterspersed(false)
 	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "keep stdin open for the command")
@@ -344,7 +348,7 @@ func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List started containers with their meta",
-		Long: "List the box's started containers: ID, project dir, mounts with modes and " +
+		Long: "List the box's started containers: name, project dir, mounts with modes and " +
 			"packages, read from each container's meta label.\n\n" + lsFormatHelp,
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {

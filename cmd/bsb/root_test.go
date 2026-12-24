@@ -111,18 +111,18 @@ func TestUsageErrors(t *testing.T) {
 		{"ls takes no dirs", []string{box, "ls", "/a"}},
 		{"unknown flag", []string{box, "ls", "--bogus"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
-		{"devshell not scoped to enter", []string{box, "enter", "someid", "--devshell", "/a"}},
+		{"devshell not scoped to enter", []string{box, "enter", "someref", "--devshell", "/a"}},
 		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
-		{"exec needs an ID and command", []string{box, "exec"}},
-		{"exec needs a command", []string{box, "exec", "someid"}},
-		{"exec missing command after separator", []string{box, "exec", "someid", "--"}},
-		{"exec empty command", []string{box, "exec", "someid", "--", ""}},
-		{"enter needs an ID", []string{box, "enter"}},
-		{"enter takes exactly one ID", []string{box, "enter", "a", "b"}},
-		{"down needs an ID", []string{box, "down"}},
-		{"down takes exactly one ID", []string{box, "down", "a", "b"}},
-		{"enter no longer takes unsafe-bind", []string{box, "enter", "someid", "--unsafe-bind", "/a"}},
-		{"down no longer takes unsafe-bind", []string{box, "down", "someid", "--unsafe-bind", "/a"}},
+		{"exec needs a ref and command", []string{box, "exec"}},
+		{"exec needs a command", []string{box, "exec", "someref"}},
+		{"exec missing command after separator", []string{box, "exec", "someref", "--"}},
+		{"exec empty command", []string{box, "exec", "someref", "--", ""}},
+		{"enter needs a ref", []string{box, "enter"}},
+		{"enter takes exactly one ref", []string{box, "enter", "a", "b"}},
+		{"down needs a ref", []string{box, "down"}},
+		{"down takes exactly one ref", []string{box, "down", "a", "b"}},
+		{"enter no longer takes unsafe-bind", []string{box, "enter", "someref", "--unsafe-bind", "/a"}},
+		{"down no longer takes unsafe-bind", []string{box, "down", "someref", "--unsafe-bind", "/a"}},
 		{"old start is removed", []string{box, "start"}},
 		{"old stop is removed", []string{box, "stop"}},
 	}
@@ -182,7 +182,10 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("bsb %s exec --help: %v", box, err)
 	}
 	normalized := strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"bsb " + box + " exec", "exec <container-id> -- <command>"} {
+	for _, want := range []string{
+		"bsb " + box + " exec", "exec <ref> -- <command>",
+		"unique dash-aligned suffix", "within this box", "podman hex IDs are not accepted",
+	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("exec help missing %q:\n%s", want, out)
 		}
@@ -199,9 +202,23 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("bsb %s enter --help: %v", box, err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"enter <container-id>", "default interactive shell (fish)"} {
+	for _, want := range []string{
+		"enter <ref>", "default interactive shell (fish)", "unique dash-aligned suffix", "within this box",
+	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("enter help missing %q:\n%s", want, out)
+		}
+	}
+	assertLineWidth(t, out, 100)
+
+	out, err = execRoot(t, box, "down", "--help")
+	if err != nil {
+		t.Fatalf("bsb %s down --help: %v", box, err)
+	}
+	normalized = strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"down <ref>", "unique dash-aligned suffix", "podman hex IDs are not accepted"} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("down help missing %q:\n%s", want, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
@@ -226,7 +243,10 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("bsb %s up --help: %v", box, err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"--devshell", "--recreate", "configuration revision", "only its devShell is used by default", "Additional dirs are plain mounts"} {
+	for _, want := range []string{
+		"--devshell", "--recreate", "configuration revision", "only its devShell is used by default",
+		"Additional dirs are plain mounts", "container name on success", "unique dash-aligned suffix",
+	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)
 		}
@@ -481,7 +501,7 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 
-	// Container commands complete IDs and have no lifecycle flags.
+	// Container commands complete refs and have no lifecycle flags.
 	for _, sub := range []string{"down", "enter", "exec"} {
 		subCmd := findSub(t, boxCmd, sub)
 		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "yes", "recreate"} {
@@ -490,7 +510,7 @@ func TestFlagScoping(t *testing.T) {
 			}
 		}
 		if subCmd.ValidArgsFunction == nil {
-			t.Errorf("%s missing ValidArgsFunction for container ID completion", sub)
+			t.Errorf("%s missing ValidArgsFunction for ref completion", sub)
 		}
 	}
 
@@ -527,9 +547,9 @@ func TestExecCommandArgsPassThrough(t *testing.T) {
 		args        []string
 		wantCommand []string
 	}{
-		{name: "separator", args: []string{"someid", "--", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
-		{name: "no separator", args: []string{"someid", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
-		{name: "bsb flags belong to command", args: []string{"someid", "echo", "--dry-run", "--help"}, wantCommand: []string{"echo", "--dry-run", "--help"}},
+		{name: "separator", args: []string{"someref", "--", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
+		{name: "no separator", args: []string{"someref", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
+		{name: "bsb flags belong to command", args: []string{"someref", "echo", "--dry-run", "--help"}, wantCommand: []string{"echo", "--dry-run", "--help"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -539,12 +559,12 @@ func TestExecCommandArgsPassThrough(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := cmd.Flags().Args()
-			id, command, err := splitExecArgs(args)
+			ref, command, err := splitExecArgs(args)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if id != "someid" {
-				t.Errorf("exec ID = %q, want someid", id)
+			if ref != "someref" {
+				t.Errorf("exec ref = %q, want someref", ref)
 			}
 			if !slices.Equal(command, tc.wantCommand) {
 				t.Errorf("exec command = %q, want %q", command, tc.wantCommand)
