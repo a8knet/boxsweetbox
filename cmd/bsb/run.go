@@ -43,6 +43,18 @@ type runner struct {
 	nixPrintEnvFn    func(dir, nixpkgsPath string) (data, errOut []byte, err error)
 	forceRecreate    bool
 	revisionFn       func(upConfiguration) (string, error)
+	loadBoxFn        func(box string) error
+}
+
+// loadBox exports the resolved box's app name for subsequent podman spawns.
+// Discovery queries precede resolution; every resolved mutation or exec loads
+// its box first. The function field keeps tests independent of embedded specs.
+func (r *runner) loadBox(box string) error {
+	if r.loadBoxFn != nil {
+		return r.loadBoxFn(box)
+	}
+	_, err := loadSpec(box)
+	return err
 }
 
 func (r *runner) errWriter() io.Writer {
@@ -209,14 +221,19 @@ func (r *runner) phase(msg string, fn func()) {
 	phaseTo(r.errWriter(), progress, msg, fn)
 }
 
-// matchContainerRef finds the unique container name matching ref: an exact
-// full-name match or a dash-aligned suffix match (the name ends with "-"+ref).
-// Zero or multiple matches are errors.
+// matchContainerRef prefers an exact full-name match. Otherwise it requires a
+// unique dash-aligned suffix match (the name ends with "-"+ref). Zero or
+// multiple suffix matches are errors.
 func matchContainerRef(names []string, ref string) (string, error) {
+	for _, name := range names {
+		if name == ref {
+			return name, nil
+		}
+	}
 	var matches []string
-	for _, n := range names {
-		if n == ref || strings.HasSuffix(n, "-"+ref) {
-			matches = append(matches, n)
+	for _, name := range names {
+		if strings.HasSuffix(name, "-"+ref) {
+			matches = append(matches, name)
 		}
 	}
 	switch len(matches) {
@@ -229,53 +246,78 @@ func matchContainerRef(names []string, ref string) (string, error) {
 	}
 }
 
-// resolveContainerRef lists the box's containers and resolves ref to a full
-// container name. Usage problems (no match, ambiguous) exit 2, podman
-// failures exit 1; messages are printed here like the other run helpers.
-func (r *runner) resolveContainerRef(prog, box, ref string) (string, int) {
-	out, err := r.query(podman.ListArgs("box="+box, "{{.Names}}")...)
+// matchContainerTarget resolves ref against globally listed rows while
+// retaining the box and metadata needed by subsequent operations.
+func matchContainerTarget(rows []lsRow, ref string) (lsRow, error) {
+	names := make([]string, len(rows))
+	for i, row := range rows {
+		names[i] = row.Name
+	}
+	name, err := matchContainerRef(names, ref)
+	if err != nil {
+		return lsRow{}, err
+	}
+	for _, row := range rows {
+		if row.Name == name {
+			return row, nil
+		}
+	}
+	return lsRow{}, fmt.Errorf("no container matching %q", ref)
+}
+
+// resolveContainerRef lists every bsb-owned container and resolves ref
+// globally. The ownership label filter is part of the safety boundary: an
+// unrelated container with a matching name is never a candidate. Usage
+// problems (no match, ambiguous) exit 2, podman failures exit 1.
+func (r *runner) resolveContainerRef(prog, ref string) (lsRow, int) {
+	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return "", 1
+		return lsRow{}, 1
 	}
-	name, err := matchContainerRef(strings.Fields(out), ref)
+	target, err := matchContainerTarget(parseLsRows(raw), ref)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v (box %s)\n", prog, err, box)
-		return "", 2
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return lsRow{}, 2
 	}
-	return name, 0
+	return target, 0
 }
 
-// resolveRunningContainer resolves ref and verifies that the container is
-// running, sharing the behavior needed by enter and exec.
-func (r *runner) resolveRunningContainer(prog, box, ref string) (string, int) {
-	name, code := r.resolveContainerRef(prog, box, ref)
+// resolveRunningContainer resolves ref globally and verifies that the target
+// is running, sharing the behavior needed by enter and exec.
+func (r *runner) resolveRunningContainer(prog, ref string) (lsRow, int) {
+	target, code := r.resolveContainerRef(prog, ref)
 	if code != 0 {
-		return "", code
+		return lsRow{}, code
 	}
-	running, err := r.query(podman.InspectRunningArgs(name)...)
+	running, err := r.query(podman.InspectRunningArgs(target.Name)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
-		return "", 1
+		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, target.Name, err)
+		return lsRow{}, 1
 	}
 	if running != "true" {
-		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, name)
-		return "", 1
+		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, target.Name)
+		return lsRow{}, 1
 	}
-	return name, 0
+	return target, 0
 }
 
-// runDown removes the container resolved from the ref.
-func runDown(prog, box, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runDown removes the globally resolved, bsb-owned container. The resolved
+// box's spec is loaded before removal so helpers inherit the right app.
+func runDown(prog, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	name, code := r.resolveContainerRef(prog, box, ref)
+	target, code := r.resolveContainerRef(prog, ref)
 	if code != 0 {
 		return code
 	}
-	return r.run(podman.RemoveArgs(name)...)
+	if err := r.loadBox(target.Box); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	return r.run(podman.RemoveArgs(target.Name)...)
 }
 
-var errDownAllConfirmation = errors.New("all down requires --yes when not interactive")
+var errDownAllConfirmation = errors.New("down all is interactive only; list refs and down them individually")
 
 // promptDownAll asks for confirmation when interactive is true. Any answer
 // other than y or yes declines, including an empty line or EOF.
@@ -310,25 +352,27 @@ func (r *runner) confirmDownAll(count int) (bool, error) {
 	return promptDownAll(os.Stdin, os.Stderr, count, stdinIsTTY() && stderrIsTTY())
 }
 
-// runDownAll removes every bsb-managed container (label app=bsb) after the
-// required confirmation. Dry-run prints the plan without prompting.
-func runDownAll(prog string, dryRun dryRunMode, verbose, yes bool, out io.Writer) int {
+// runDownAll removes every bsb-managed container (label app=bsb) after
+// interactive confirmation, loading each resolved box before its removal.
+// Real non-interactive use is forbidden; dry-run prints the plan without
+// prompting.
+func runDownAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runDownAllWithRunner(r, prog, yes)
+	return runDownAllWithRunner(r, prog)
 }
 
-func runDownAllWithRunner(r *runner, prog string, yes bool) int {
-	raw, err := r.query(podman.ListArgs(podman.AppLabel, "{{.Names}}")...)
+func runDownAllWithRunner(r *runner, prog string) int {
+	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 1
 	}
-	names := strings.Fields(raw)
-	if len(names) == 0 {
+	rows := parseLsRows(raw)
+	if len(rows) == 0 {
 		return 0
 	}
-	if !r.dryRun.enabled() && !yes {
-		approved, err := r.confirmDownAll(len(names))
+	if !r.dryRun.enabled() {
+		approved, err := r.confirmDownAll(len(rows))
 		if errors.Is(err, errDownAllConfirmation) {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 			return 2
@@ -342,8 +386,12 @@ func runDownAllWithRunner(r *runner, prog string, yes bool) int {
 			return 0
 		}
 	}
-	for _, name := range names {
-		if code := r.run(podman.RemoveArgs(name)...); code != 0 {
+	for _, row := range rows {
+		if err := r.loadBox(row.Box); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			return 1
+		}
+		if code := r.run(podman.RemoveArgs(row.Name)...); code != 0 {
 			return code
 		}
 	}
@@ -480,7 +528,7 @@ func runLs(box string, dryRun dryRunMode, verbose bool, format string, out, errO
 		return usageError{err}
 	}
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out, errOut: errOut}
-	raw, err := r.query(podman.ListArgs("box="+box, psLsFormat)...)
+	raw, err := r.query(podman.ListArgs("box="+box, psLsFormat, podman.AppLabel)...)
 	if err != nil {
 		return fmt.Errorf("list containers for box %s: %w", box, err)
 	}
@@ -520,22 +568,26 @@ func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Wri
 	return nil
 }
 
-// runEnter opens the default shell in the running container resolved from the
-// ref; the working dir comes from the container's bsb.meta label, written at up.
-func runEnter(prog, box, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runEnter opens the default shell in the globally resolved running container;
+// the working dir comes from the container's bsb.meta label, written at up.
+func runEnter(prog, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	name, code := r.resolveRunningContainer(prog, box, ref)
+	target, code := r.resolveRunningContainer(prog, ref)
 	if code != 0 {
 		return code
 	}
-	raw, err := r.query(podman.InspectMetaArgs(name)...)
+	if err := r.loadBox(target.Box); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	raw, err := r.query(podman.InspectMetaArgs(target.Name)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 1
 	}
 	m, err := meta.Decode(raw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s %s up <dirs>\n", prog, name, err, prog, box)
+		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s up %s <project> [extra-dir...]\n", prog, target.Name, err, prog, target.Box)
 		return 1
 	}
 	self, err := os.Executable()
@@ -543,22 +595,26 @@ func runEnter(prog, box, ref string, dryRun dryRunMode, verbose bool, out io.Wri
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
 	}
-	return r.run(podman.EnterArgs(name, m.Project, stdoutIsTTY(), self)...)
+	return r.run(podman.EnterArgs(target.Name, m.Project, stdoutIsTTY(), self)...)
 }
 
-// runExec runs an arbitrary command in the running container resolved from
-// the ref. Command arguments stay distinct and never pass through a shell.
-func runExec(prog, box, ref string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runExec runs an arbitrary command in the globally resolved running container.
+// Command arguments stay distinct and never pass through a shell.
+func runExec(prog, ref string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runExecWithRunner(r, prog, box, ref, command, interactive, tty)
+	return runExecWithRunner(r, prog, ref, command, interactive, tty)
 }
 
-func runExecWithRunner(r *runner, prog, box, ref string, command []string, interactive, tty bool) int {
-	name, code := r.resolveRunningContainer(prog, box, ref)
+func runExecWithRunner(r *runner, prog, ref string, command []string, interactive, tty bool) int {
+	target, code := r.resolveRunningContainer(prog, ref)
 	if code != 0 {
 		return code
 	}
-	return r.run(podman.ExecArgs(name, interactive, tty, command)...)
+	if err := r.loadBox(target.Box); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return 1
+	}
+	return r.run(podman.ExecArgs(target.Name, interactive, tty, command)...)
 }
 
 type upConfiguration struct {

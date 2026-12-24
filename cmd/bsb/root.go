@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -85,12 +86,9 @@ func (m *dryRunMode) Type() string { return "mode" }
 func (m dryRunMode) enabled() bool  { return m != dryRunOff }
 func (m dryRunMode) readOnly() bool { return m == dryRunRO }
 
-// newRootCmd builds the whole command tree: the root, one group per embedded
-// box, the "all" pseudo-box, the "boxes" listing command, and the hidden
-// entrypoint. Boxes are runtime data from the embedded specs, so the tree is
-// generated at startup rather than declared statically; cobra then provides
-// per-subcommand help, usage
-// errors and shell completion natively.
+// newRootCmd builds the stable verb-first command tree. Box names are
+// positional args rather than command groups, so they cannot collide with
+// root commands during traversal.
 func newRootCmd() *cobra.Command {
 	var dryRun dryRunMode
 	var verbose bool
@@ -99,9 +97,9 @@ func newRootCmd() *cobra.Command {
 		Use:   prog,
 		Short: "Podman sandbox launcher",
 		Long: prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
-			"up creates or reuses a box container for the given project dirs, enter opens an interactive shell, " +
-			"exec runs a command, down removes a container, ls lists started boxes; " +
-			"select dry-run modes with --dry-run=MODE; boxes lists the configured boxes.",
+			"up <box> <project> creates or reuses a container, down <ref>|all removes containers, " +
+			"enter opens an interactive shell, exec runs a command, and ls [box|all] lists containers; " +
+			"boxes lists configured boxes and prints their specs; select dry-run modes with --dry-run=MODE.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          rootArgs,
@@ -118,10 +116,15 @@ func newRootCmd() *cobra.Command {
 		return usageError{err}
 	})
 
-	for _, box := range spec.Boxes() {
-		root.AddCommand(newBoxCmd(box, &dryRun, &verbose))
-	}
-	root.AddCommand(newAllCmd(&dryRun, &verbose), newBoxesCmd(), newEntrypointCmd())
+	root.AddCommand(
+		newUpCmd(&dryRun, &verbose),
+		newDownCmd(&dryRun, &verbose),
+		newEnterCmd(&dryRun, &verbose),
+		newExecCmd(&dryRun, &verbose),
+		newLsCmd(&dryRun, &verbose),
+		newBoxesCmd(),
+		newEntrypointCmd(),
+	)
 	return root
 }
 
@@ -142,65 +145,79 @@ func newEntrypointCmd() *cobra.Command {
 	}
 }
 
-// rootArgs rejects leftover positional args on the root: command traversal
-// consumes the box name and the subcommand, so anything left is an unknown
-// box. The message starts with "unknown command" so fang recognizes it as
-// a usage error and suggests --help.
+// rootArgs rejects leftover positional args on the root. The message starts
+// with "unknown command" so fang recognizes it as a usage error and suggests
+// --help.
 func rootArgs(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return nil
 	}
-	return usageError{fmt.Errorf("unknown command %q for %q (known boxes: %s, or \"all\" and \"boxes\")", args[0], cmd.CommandPath(), strings.Join(spec.Boxes(), ", "))}
+	return usageError{fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())}
 }
 
-// newBoxCmd builds the group of one embedded box: the group itself (help, or
-// --show-spec) plus the up/down/enter/exec/ls subcommands. The group is runnable
-// so its args validator rejects stray arguments; a non-runnable group would
-// silently print help and exit 0 on "bsb <box> <dir>".
-func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	var showSpec bool
+func knownBox(box string) bool {
+	return slices.Contains(spec.Boxes(), box)
+}
 
-	cmd := &cobra.Command{
-		Use:   box,
-		Short: "Manage the " + box + " sandbox",
-		Args:  usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if showSpec {
-				if err := rejectNoopOutputFlags(cmd); err != nil {
-					return err
-				}
-				data, err := spec.JSON(box)
-				if err != nil {
-					return err
-				}
-				fmt.Fprint(cmd.OutOrStdout(), string(data))
-				return nil
-			}
-			return cmd.Help()
-		},
+// validateBoxArg validates the first positional arg when present. Argument
+// count requirements are composed separately with cobra's validators.
+func validateBoxArg(_ *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
 	}
-	cmd.Flags().BoolVar(&showSpec, "show-spec", false, "print the box spec JSON and exit")
-	cmd.AddCommand(
-		newUpCmd(box, dryRun, verbose),
-		newDownCmd(box, dryRun, verbose),
-		newEnterCmd(box, dryRun, verbose),
-		newExecCmd(box, dryRun, verbose),
-		newLsCmd(box, dryRun, verbose),
-	)
-	return cmd
+	if !knownBox(args[0]) {
+		return fmt.Errorf("unknown box %q (known boxes: %s)", args[0], strings.Join(spec.Boxes(), ", "))
+	}
+	return nil
 }
 
-const containerRefHelp = "A ref is a full container name or any unique dash-aligned suffix within this box; " +
+func validateLsArg(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 && args[0] == "all" {
+		return nil
+	}
+	return validateBoxArg(cmd, args)
+}
+
+func completeBoxNames(toComplete string) []string {
+	var comps []string
+	for _, box := range spec.Boxes() {
+		if strings.HasPrefix(box, toComplete) {
+			comps = append(comps, box)
+		}
+	}
+	return comps
+}
+
+func completeUpArgs(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) == 0 {
+		return completeBoxNames(toComplete), cobra.ShellCompDirectiveNoFileComp
+	}
+	return nil, cobra.ShellCompDirectiveDefault
+}
+
+func completeLsArgs(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	comps := completeBoxNames(toComplete)
+	if strings.HasPrefix("all", toComplete) {
+		comps = append([]string{cobra.CompletionWithDesc("all", "List every bsb container")}, comps...)
+	}
+	return comps, cobra.ShellCompDirectiveNoFileComp
+}
+
+const containerRefHelp = "A ref is a full container name or any unique dash-aligned suffix across all bsb boxes; " +
 	"podman hex IDs are not accepted."
 
-func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newUpCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
 	var recreate bool
 
 	cmd := &cobra.Command{
-		Use:   "up <project> [extra-dir...]",
+		Use:   "up <box> <dir> [dir...]",
 		Short: "Ensure the box container is running",
-		Long: "Create and start the box container for the given project dirs, reuse it when already running, " +
+		Long: "Syntax: up <box> <project> [extra-dir...]. " +
+			"Create and start the box container for the given project dirs, reuse it when already running, " +
 			"or recreate it when stopped, without attaching. " +
 			"The project dir is required explicitly; bsb never defaults to the current directory. " +
 			"It is the workdir, and only its devShell is used by default. " +
@@ -212,14 +229,16 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
 			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
-		Args: usageArgs(cobra.MinimumNArgs(1)),
+		Args:              usageArgs(cobra.MatchAll(cobra.MinimumNArgs(2), validateBoxArg)),
+		ValidArgsFunction: completeUpArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			box := args[0]
 			s, err := loadSpec(box)
 			if err != nil {
 				return err
 			}
 			return exitCodeErr(runUp(
-				prog, box, s, args, roBinds, unsafeBinds, packages, devShells, recreate,
+				prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate,
 				*dryRun, *verbose, cmd.OutOrStdout(),
 			))
 		},
@@ -232,21 +251,35 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newDownCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:   "down <ref>",
-		Short: "Force-remove the container",
+		Use:   "down <ref>|all",
+		Short: "Remove one container, or all interactively",
 		Long: "Force-remove the container resolved from the given ref. " + containerRefHelp + " " +
-			"This permanently deletes its writable layer and metadata.",
+			"This permanently deletes its writable layer and metadata. " +
+			"With all, force-remove every bsb container after interactive confirmation. " +
+			"Real non-interactive bulk removal is forbidden; scripts should list refs and down them individually. " +
+			"Dry-run never prompts.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeContainerRefs(box),
+		ValidArgsFunction: completeDownArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := loadSpec(box); err != nil {
-				return err
+			if args[0] == "all" {
+				return exitCodeErr(runDownAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
 			}
-			return exitCodeErr(runDown(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runDown(prog, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
+}
+
+func completeDownArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	comps, directive := completeContainerRefs()(cmd, args, toComplete)
+	if strings.HasPrefix("all", toComplete) {
+		comps = append([]string{cobra.CompletionWithDesc("all", "Remove every bsb container (interactive only)")}, comps...)
+	}
+	return comps, directive
 }
 
 // parseContainerCompletions turns podman container ls output in
@@ -268,12 +301,11 @@ func parseContainerCompletions(out, toComplete string) []string {
 	return comps
 }
 
-// completeContainerRefs completes the box's container refs for down, enter, and exec:
-// one podman call per invocation, silent empty result on failure (completion
-// must never error loudly).
-func completeContainerRefs(box string) cobra.CompletionFunc {
+// completeContainerRefs completes refs across every bsb-owned box with one
+// podman call per invocation, silent empty result on failure.
+func completeContainerRefs() cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		out, err := podman.Query(podman.ListArgs("box="+box, psMetaFormat)...)
+		out, err := podman.Query(podman.ListArgs(podman.AppLabel, psMetaFormat)...)
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
@@ -281,19 +313,19 @@ func completeContainerRefs(box string) cobra.CompletionFunc {
 	}
 }
 
-// completeFirstContainerRef completes only the ref argument of exec;
-// command names and their arguments must not receive container completions.
-func completeFirstContainerRef(box string) cobra.CompletionFunc {
-	complete := completeContainerRefs(box)
+// completeFirstContainerRef completes only the ref argument. Later arguments
+// use laterDirective: file completion for exec commands, none for enter.
+func completeFirstContainerRef(laterDirective cobra.ShellCompDirective) cobra.CompletionFunc {
+	complete := completeContainerRefs()
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
-			return nil, cobra.ShellCompDirectiveDefault
+			return nil, laterDirective
 		}
 		return complete(cmd, args, toComplete)
 	}
 }
 
-func newEnterCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newEnterCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "enter <ref>",
 		Short: "Open an interactive shell",
@@ -301,12 +333,9 @@ func newEnterCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			"fails if it is not running. " + containerRefHelp + " " +
 			"The working dir comes from the container's meta label.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeContainerRefs(box),
+		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveNoFileComp),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := loadSpec(box); err != nil {
-				return err
-			}
-			return exitCodeErr(runEnter(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runEnter(prog, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
 }
@@ -333,26 +362,23 @@ func validateExecArgs(_ *cobra.Command, args []string) error {
 	return err
 }
 
-func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newExecCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var interactive, tty bool
 	cmd := &cobra.Command{
-		Use:   "exec <ref> -- <command> [args...]",
+		Use:   "exec <ref> -- <command>",
 		Short: "Run a command in the container",
 		Long: "Run a command with its arguments in the running container resolved from the given ref; " +
 			"fails if it is not running. " + containerRefHelp + " " +
 			"The container's configured workdir applies. Bsb flags must precede the ref; " +
 			"later arguments belong to the command. Use -- to separate the command explicitly.",
 		Args:              usageArgs(validateExecArgs),
-		ValidArgsFunction: completeFirstContainerRef(box),
+		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveDefault),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref, command, err := splitExecArgs(args)
 			if err != nil {
 				return usageError{err}
 			}
-			if _, err := loadSpec(box); err != nil {
-				return err
-			}
-			return exitCodeErr(runExec(prog, box, ref, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runExec(prog, ref, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
 	// Stop parsing bsb flags at the ref so command flags such as
@@ -371,68 +397,25 @@ const lsFormatHelp = "With --format, evaluate a Go template once per container. 
 
 const lsFormatFlagHelp = "Go template per container; json helper emits JSON Lines"
 
-func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var format string
 	cmd := &cobra.Command{
-		Use:   "ls",
-		Short: "List started containers with their meta",
-		Long: "List the box's started containers: name, project dir, mounts with modes and " +
-			"packages, read from each container's meta label.\n\n" + lsFormatHelp,
-		Args: usageArgs(cobra.NoArgs),
+		Use:   "ls [box|all]",
+		Short: "List started containers",
+		Long: "List every bsb container as compact box-and-name lines by default. " +
+			"With a box, list that box's containers in detailed blocks with name, project dir, mounts with modes, " +
+			"and packages read from each container's meta label. With all, use the default compact output.\n\n" + lsFormatHelp,
+		Args:              usageArgs(cobra.MatchAll(cobra.MaximumNArgs(1), validateLsArg)),
+		ValidArgsFunction: completeLsArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 || args[0] == "all" {
+				return runLsAll(*dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			}
+			box := args[0]
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
 			return runLs(box, *dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
-		},
-	}
-	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
-	return cmd
-}
-
-// newAllCmd builds the "all" pseudo-box: down and ls act on every bsb
-// container regardless of box and take no project dirs. Like the box groups
-// it is runnable so stray arguments are rejected instead of silently
-// printing help.
-func newAllCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "all",
-		Short: "Act on every bsb container, regardless of box",
-		Args:  usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return cmd.Help()
-		},
-	}
-	cmd.AddCommand(newAllDownCmd(dryRun, verbose), newAllLsCmd(dryRun, verbose))
-	return cmd
-}
-
-func newAllDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	var yes bool
-	cmd := &cobra.Command{
-		Use:   "down",
-		Short: "Force-remove every bsb container",
-		Long: "Force-remove every bsb container after confirmation. " +
-			"Interactive use prompts; non-interactive use requires --yes. Dry-run never prompts.",
-		Args: usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return exitCodeErr(runDownAll(prog, *dryRun, *verbose, yes, cmd.OutOrStdout()))
-		},
-	}
-	cmd.Flags().BoolVar(&yes, "yes", false, "skip confirmation; required for non-interactive use")
-	return cmd
-}
-
-func newAllLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	var format string
-	cmd := &cobra.Command{
-		Use:   "ls",
-		Short: "List every bsb container",
-		Long: "List every bsb container as compact box-and-name lines; " +
-			"use bsb <box> ls for per-container details.\n\n" + lsFormatHelp,
-		Args: usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLsAll(*dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)

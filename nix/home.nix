@@ -304,14 +304,14 @@ in
       install bsb with the configured boxes.
     '';
 
-    # the box name lands in container names and labels and is a CLI argument,
-    # so keep it podman/flag safe; "all" and "boxes" are reserved root commands
+    # the box name lands in container names and labels and is a positional CLI
+    # argument, so keep it podman/flag safe; "all" is reserved for global selectors
     assertions = [
       {
-        assertion = lib.all (
-          name: name != "all" && name != "boxes" && builtins.match "^[a-z0-9][a-z0-9-]*$" name != null
-        ) (lib.attrNames config.bsb.boxes);
-        message = "bsb.boxes: box names must match ^[a-z0-9][a-z0-9-]*$ and must not be \"all\" or \"boxes\", got: ${lib.concatStringsSep ", " (lib.attrNames config.bsb.boxes)}";
+        assertion = lib.all (name: name != "all" && builtins.match "^[a-z0-9][a-z0-9-]*$" name != null) (
+          lib.attrNames config.bsb.boxes
+        );
+        message = "bsb.boxes: box names must match ^[a-z0-9][a-z0-9-]*$ and must not be \"all\", got: ${lib.concatStringsSep ", " (lib.attrNames config.bsb.boxes)}";
       }
     ];
   };

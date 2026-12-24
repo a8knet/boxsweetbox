@@ -25,13 +25,24 @@ func execRoot(t *testing.T, args ...string) (string, error) {
 	root.SetOut(buf)
 	root.SetErr(buf)
 	root.SetArgs(args)
+	oldApp, hadApp := os.LookupEnv("BSB_APP")
+	defer func() {
+		var err error
+		if hadApp {
+			err = os.Setenv("BSB_APP", oldApp)
+		} else {
+			err = os.Unsetenv("BSB_APP")
+		}
+		if err != nil {
+			t.Errorf("restore BSB_APP: %v", err)
+		}
+	}()
 	err := execute(root)
 	return buf.String(), err
 }
 
 // testBox returns the first embedded box name; the tests derive everything
-// from the embedded specs so they hold for any box set (the committed
-// example spec in dev builds, user boxes in specsdir builds).
+// from the embedded specs so they hold for any box set.
 func testBox(t *testing.T) string {
 	t.Helper()
 	boxes := spec.Boxes()
@@ -41,7 +52,6 @@ func testBox(t *testing.T) string {
 	return boxes[0]
 }
 
-// subNames lists the direct subcommand names of cmd, sorted.
 func subNames(cmd *cobra.Command) []string {
 	var names []string
 	for _, c := range cmd.Commands() {
@@ -51,7 +61,6 @@ func subNames(cmd *cobra.Command) []string {
 	return names
 }
 
-// findSub returns the direct subcommand of cmd with the given name.
 func findSub(t *testing.T, cmd *cobra.Command, name string) *cobra.Command {
 	t.Helper()
 	for _, c := range cmd.Commands() {
@@ -63,30 +72,79 @@ func findSub(t *testing.T, cmd *cobra.Command, name string) *cobra.Command {
 	return nil
 }
 
-func TestTreeStructure(t *testing.T) {
-	root := newRootCmd()
-	boxes := spec.Boxes()
-	if len(boxes) == 0 {
-		t.Fatal("no embedded boxes")
+func completionCandidates(out string) []string {
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		name, _, _ := strings.Cut(line, "\t")
+		names = append(names, name)
 	}
+	return names
+}
 
-	want := append(slices.Clone(boxes), "all", "boxes", "entrypoint")
-	slices.Sort(want)
-	if got := subNames(root); !slices.Equal(got, want) {
-		t.Errorf("root subcommands = %v, want %v", got, want)
-	}
-	for _, box := range boxes {
-		boxCmd := findSub(t, root, box)
-		if got, want := subNames(boxCmd), []string{"down", "enter", "exec", "ls", "up"}; !slices.Equal(got, want) {
-			t.Errorf("box %s subcommands = %v, want %v", box, got, want)
+func requireCandidates(t *testing.T, out string, want ...string) {
+	t.Helper()
+	got := completionCandidates(out)
+	for _, candidate := range want {
+		if !slices.Contains(got, candidate) {
+			t.Errorf("completion candidates = %v, want it to contain %q; output:\n%s", got, candidate, out)
 		}
 	}
-	all := findSub(t, root, "all")
-	if got, want := subNames(all), []string{"down", "ls"}; !slices.Equal(got, want) {
-		t.Errorf("all subcommands = %v, want %v", got, want)
-	}
+}
 
-	// The in-container entrypoint is a hidden subcommand, not a root flag.
+func isolateEntrypointEnv(t *testing.T, marker string) string {
+	t.Helper()
+	home := t.TempDir()
+	runtimeDir := filepath.Join(home, "runtime")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	t.Setenv("BSB_ENTRYPOINT", marker)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+	return runtimeDir
+}
+
+func installFakePodman(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\nprintf '%s\\tBSB_APP=%s\\n' \"$*\" \"${BSB_APP-}\" >> \"$BSB_TEST_LOG\"\n" + body
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BSB_TEST_LOG", log)
+	return log
+}
+
+func resetCalls(t *testing.T, log string) {
+	t.Helper()
+	if err := os.WriteFile(log, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readCalls(t *testing.T, log string) string {
+	t.Helper()
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestTreeStructure(t *testing.T) {
+	root := newRootCmd()
+	want := []string{"boxes", "down", "enter", "entrypoint", "exec", "ls", "up"}
+	slices.Sort(want)
+	got := subNames(root)
+	if !slices.Equal(got, want) {
+		t.Errorf("root subcommands = %v, want %v", got, want)
+	}
 	if cmd := findSub(t, root, "entrypoint"); !cmd.Hidden {
 		t.Error("entrypoint command is not hidden")
 	}
@@ -95,17 +153,48 @@ func TestTreeStructure(t *testing.T) {
 	}
 }
 
-func TestEntrypointCommand(t *testing.T) {
-	home := t.TempDir()
-	runtimeDir := filepath.Join(home, "runtime")
-	t.Setenv("HOME", home)
-	t.Setenv("PATH", home)
-	t.Setenv("BSB_ENTRYPOINT", "")
-	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
-	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
-		t.Setenv(key, filepath.Join(home, key))
+func TestCommandNamesArePositionalBoxArgs(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantCmd  string
+		wantArgs []string
+	}{
+		{
+			name: "up as box", args: []string{"up", "up", "/project"},
+			wantCmd: "up", wantArgs: []string{"up", "/project"},
+		},
+		{
+			name: "ls as box", args: []string{"ls", "ls"},
+			wantCmd: "ls", wantArgs: []string{"ls"},
+		},
+		{
+			name: "help as box", args: []string{"boxes", "help"},
+			wantCmd: "boxes", wantArgs: []string{"help"},
+		},
+		{
+			name: "entrypoint as box", args: []string{"up", "entrypoint", "/project"},
+			wantCmd: "up", wantArgs: []string{"entrypoint", "/project"},
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, args, err := newRootCmd().Find(tc.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cmd.Name() != tc.wantCmd || !slices.Equal(args, tc.wantArgs) {
+				t.Errorf(
+					"Find(%v) = command %q, args %v; want command %q, args %v",
+					tc.args, cmd.Name(), args, tc.wantCmd, tc.wantArgs,
+				)
+			}
+		})
+	}
+}
 
+func TestEntrypointCommand(t *testing.T) {
+	runtimeDir := isolateEntrypointEnv(t, "")
 	_, err := execRoot(t, "entrypoint")
 	if got := exitCode(err); got != 1 {
 		t.Fatalf("direct entrypoint exit code = %d, want 1 (err %v)", got, err)
@@ -130,16 +219,7 @@ func TestEntrypointCommand(t *testing.T) {
 
 func TestNoopOutputFlagScope(t *testing.T) {
 	box := testBox(t)
-	home := t.TempDir()
-	runtimeDir := filepath.Join(home, "runtime")
-	t.Setenv("HOME", home)
-	t.Setenv("PATH", home)
-	t.Setenv("BSB_ENTRYPOINT", "1")
-	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
-	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
-		t.Setenv(key, filepath.Join(home, key))
-	}
-
+	runtimeDir := isolateEntrypointEnv(t, "1")
 	rejected := []struct {
 		name     string
 		args     []string
@@ -148,8 +228,8 @@ func TestNoopOutputFlagScope(t *testing.T) {
 		{name: "boxes dry-run", args: []string{"boxes", "--dry-run"}, wantFlag: "dry-run"},
 		{name: "boxes verbose", args: []string{"--verbose", "boxes"}, wantFlag: "verbose"},
 		{name: "boxes explicit false", args: []string{"boxes", "--verbose=false"}, wantFlag: "verbose"},
-		{name: "show spec dry-run", args: []string{box, "--show-spec", "--dry-run=ro"}, wantFlag: "dry-run"},
-		{name: "show spec verbose", args: []string{"--verbose", box, "--show-spec"}, wantFlag: "verbose"},
+		{name: "box spec dry-run", args: []string{"boxes", box, "--dry-run=ro"}, wantFlag: "dry-run"},
+		{name: "box spec verbose", args: []string{"--verbose", "boxes", box}, wantFlag: "verbose"},
 		{name: "entrypoint dry-run", args: []string{"entrypoint", "--dry-run"}, wantFlag: "dry-run"},
 		{name: "entrypoint verbose", args: []string{"--verbose", "entrypoint"}, wantFlag: "verbose"},
 	}
@@ -174,7 +254,7 @@ func TestNoopOutputFlagScope(t *testing.T) {
 		args []string
 	}{
 		{name: "root help", args: []string{"--verbose"}},
-		{name: "box help", args: []string{"--dry-run", box}},
+		{name: "up help", args: []string{"up", "--help", "--dry-run"}},
 		{name: "boxes help", args: []string{"boxes", "--help", "--verbose"}},
 		{name: "entrypoint help", args: []string{"entrypoint", "--help", "--verbose"}},
 		{name: "completion", args: []string{"completion", "bash", "--verbose"}},
@@ -197,51 +277,51 @@ func TestUsageErrors(t *testing.T) {
 		name string
 		args []string
 	}{
-		{"unknown box", []string{"bogus"}},
-		{"unknown box with subcommand", []string{"bogus", "ls"}},
-		{"unknown subcommand", []string{box, "bogus"}},
-		{"box group takes no dirs", []string{box, "/a"}},
-		{"up needs a project", []string{box, "up"}},
-		{"all does not support up", []string{"all", "up"}},
-		{"all does not support enter", []string{"all", "enter"}},
-		{"all does not support exec", []string{"all", "exec"}},
-		{"all down takes no dirs", []string{"all", "down", "/a"}},
-		{"all ls takes no dirs", []string{"all", "ls", "/a"}},
-		{"boxes takes no args", []string{"boxes", "extra"}},
-		{"ls takes no dirs", []string{box, "ls", "/a"}},
-		{"unknown flag", []string{box, "ls", "--bogus"}},
+		{"unknown command", []string{"bogus"}},
+		{"old box form", []string{box, "ls"}},
+		{"old box up form", []string{box, "up"}},
+		{"old all form", []string{"all", "ls"}},
+		{"up needs box and project", []string{"up"}},
+		{"up needs project", []string{"up", box}},
+		{"up unknown box", []string{"up", "bogus", "/a"}},
+		{"up all is not a box", []string{"up", "all", "/a"}},
+		{"down needs a ref", []string{"down"}},
+		{"down takes exactly one ref", []string{"down", "a", "b"}},
+		{"down all rejects yes", []string{"down", "all", "--yes"}},
+		{"enter needs a ref", []string{"enter"}},
+		{"enter takes exactly one ref", []string{"enter", "a", "b"}},
+		{"exec needs a ref and command", []string{"exec"}},
+		{"exec needs a command", []string{"exec", "someref"}},
+		{"exec missing command after separator", []string{"exec", "someref", "--"}},
+		{"exec empty command", []string{"exec", "someref", "--", ""}},
+		{"ls takes at most one selector", []string{"ls", "all", "extra"}},
+		{"ls unknown box", []string{"ls", "bogus"}},
+		{"boxes takes at most one box", []string{"boxes", "a", "b"}},
+		{"boxes unknown box", []string{"boxes", "bogus"}},
+		{"unknown flag", []string{"ls", "--bogus"}},
 		{"old inner flag is removed", []string{"--inner"}},
 		{"entrypoint takes no args", []string{"entrypoint", "extra"}},
-		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
-		{"devshell not scoped to enter", []string{box, "enter", "someref", "--devshell", "/a"}},
-		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
-		{"exec needs a ref and command", []string{box, "exec"}},
-		{"exec needs a command", []string{box, "exec", "someref"}},
-		{"exec missing command after separator", []string{box, "exec", "someref", "--"}},
-		{"exec empty command", []string{box, "exec", "someref", "--", ""}},
-		{"enter needs a ref", []string{box, "enter"}},
-		{"enter takes exactly one ref", []string{box, "enter", "a", "b"}},
-		{"down needs a ref", []string{box, "down"}},
-		{"down takes exactly one ref", []string{box, "down", "a", "b"}},
-		{"enter no longer takes unsafe-bind", []string{box, "enter", "someref", "--unsafe-bind", "/a"}},
-		{"down no longer takes unsafe-bind", []string{box, "down", "someref", "--unsafe-bind", "/a"}},
-		{"old start is removed", []string{box, "start"}},
-		{"old stop is removed", []string{box, "stop"}},
+		{"flag not scoped to exec", []string{"exec", "--package", "x"}},
+		{"devshell not scoped to enter", []string{"enter", "someref", "--devshell", "/a"}},
+		{"flag not scoped to ls", []string{"ls", "--ro-bind", "/a"}},
+		{"enter no longer takes unsafe-bind", []string{"enter", "someref", "--unsafe-bind", "/a"}},
+		{"down no longer takes unsafe-bind", []string{"down", "someref", "--unsafe-bind", "/a"}},
+		{"old start is removed", []string{"start"}},
+		{"old stop is removed", []string{"stop"}},
 	}
 	for _, tc := range cases {
-		_, err := execRoot(t, tc.args...)
-		if !errors.Is(err, errUsage) {
-			t.Errorf("%s: %v error = %v, want errUsage", tc.name, tc.args, err)
-		}
-		if got := exitCode(err); got != 2 {
-			t.Errorf("%s: %v exit code = %d, want 2", tc.name, tc.args, got)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := execRoot(t, tc.args...)
+			if !errors.Is(err, errUsage) {
+				t.Errorf("error = %v, want errUsage", err)
+			}
+			if got := exitCode(err); got != 2 {
+				t.Errorf("exit code = %d, want 2", got)
+			}
+		})
 	}
 }
 
-// assertLineWidth fails if any output line exceeds max columns. fang wraps
-// Long and error text at its render width (pinned to 100 by TestMain) but
-// never wraps flag descriptions, so this pins the flag help texts too.
 func assertLineWidth(t *testing.T, out string, max int) {
 	t.Helper()
 	for _, line := range strings.Split(out, "\n") {
@@ -252,103 +332,91 @@ func assertLineWidth(t *testing.T, out string, max int) {
 }
 
 func TestHelp(t *testing.T) {
-	box := testBox(t)
-
-	// bare bsb prints help listing the boxes
 	out, err := execRoot(t)
 	if err != nil {
 		t.Fatalf("bare bsb: %v", err)
 	}
-	for _, b := range append(spec.Boxes(), "all", "boxes") {
-		if !strings.Contains(out, b) {
-			t.Errorf("root help missing %q", b)
+	for _, want := range []string{"up", "down", "enter", "exec", "ls", "boxes"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("root help missing %q", want)
 		}
 	}
 	assertLineWidth(t, out, 100)
 
-	// the box group prints help listing its subcommands
-	out, err = execRoot(t, box)
+	out, err = execRoot(t, "exec", "--help")
 	if err != nil {
-		t.Fatalf("bsb %s: %v", box, err)
-	}
-	for _, sub := range []string{"up", "down", "enter", "exec", "ls"} {
-		if !strings.Contains(out, sub) {
-			t.Errorf("box %s help missing %q", box, sub)
-		}
-	}
-	assertLineWidth(t, out, 100)
-
-	// subcommand help is specific: its own usage line, no sibling commands
-	out, err = execRoot(t, box, "exec", "--help")
-	if err != nil {
-		t.Fatalf("bsb %s exec --help: %v", box, err)
+		t.Fatalf("bsb exec --help: %v", err)
 	}
 	normalized := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
-		"bsb " + box + " exec", "exec <ref> -- <command>",
-		"unique dash-aligned suffix", "within this box", "podman hex IDs are not accepted",
+		"bsb exec", "exec <ref> -- <command>", "unique dash-aligned suffix",
+		"across all bsb boxes", "podman hex IDs are not accepted",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("exec help missing %q:\n%s", want, out)
 		}
 	}
-	for _, unwanted := range []string{"up <project>", "Ensure the box container"} {
+	for _, unwanted := range []string{"up <box>", "Ensure the box container"} {
 		if strings.Contains(normalized, unwanted) {
 			t.Errorf("exec help leaks sibling command text %q:\n%s", unwanted, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
 
-	out, err = execRoot(t, box, "enter", "--help")
+	out, err = execRoot(t, "enter", "--help")
 	if err != nil {
-		t.Fatalf("bsb %s enter --help: %v", box, err)
+		t.Fatalf("bsb enter --help: %v", err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{
-		"enter <ref>", "default interactive shell (fish)", "unique dash-aligned suffix", "within this box",
-	} {
+	for _, want := range []string{"enter <ref>", "default interactive shell (fish)", "across all bsb boxes"} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("enter help missing %q:\n%s", want, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
 
-	out, err = execRoot(t, box, "down", "--help")
+	out, err = execRoot(t, "down", "--help")
 	if err != nil {
-		t.Fatalf("bsb %s down --help: %v", box, err)
+		t.Fatalf("bsb down --help: %v", err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"down <ref>", "unique dash-aligned suffix", "podman hex IDs are not accepted"} {
+	for _, want := range []string{
+		"down <ref>|all", "across all bsb boxes", "interactive confirmation",
+		"Real non-interactive bulk removal is forbidden", "Dry-run never prompts",
+	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("down help missing %q:\n%s", want, out)
 		}
 	}
+	if strings.Contains(normalized, "--yes") {
+		t.Errorf("down help still mentions --yes:\n%s", out)
+	}
 	assertLineWidth(t, out, 100)
 
-	for _, args := range [][]string{{box, "ls", "--help"}, {"all", "ls", "--help"}} {
-		out, err = execRoot(t, args...)
-		if err != nil {
-			t.Fatalf("bsb %v: %v", args, err)
-		}
-		normalized = strings.Join(strings.Fields(out), " ")
-		for _, want := range []string{"--format", ".Box", ".Mounts", "{{json .}}", "JSON Lines"} {
-			if !strings.Contains(normalized, want) {
-				t.Errorf("bsb %v help missing %q:\n%s", args, want, out)
-			}
-		}
-		assertLineWidth(t, out, 100)
-	}
-
-	// up help carries the most flags and the longest Long text
-	out, err = execRoot(t, box, "up", "--help")
+	out, err = execRoot(t, "ls", "--help")
 	if err != nil {
-		t.Fatalf("bsb %s up --help: %v", box, err)
+		t.Fatalf("bsb ls --help: %v", err)
+	}
+	normalized = strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{
+		"ls [box|all]", "--format", ".Box", ".Mounts", "{{json .}}", "JSON Lines",
+		"compact box-and-name lines by default", "detailed blocks", "With all",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("ls help missing %q:\n%s", want, out)
+		}
+	}
+	assertLineWidth(t, out, 100)
+
+	out, err = execRoot(t, "up", "--help")
+	if err != nil {
+		t.Fatalf("bsb up --help: %v", err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
 		"--devshell", "--recreate", "configuration revision", "only its devShell is used by default",
-		"Additional dirs are plain mounts", "container name on success", "unique dash-aligned suffix",
-		"up <project> [extra-dir...]", "never defaults to the current directory",
+		"Additional dirs are plain mounts", "container name on success", "across all bsb boxes",
+		"up <box> <project> [extra-dir...]", "never defaults to the current directory",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)
@@ -356,25 +424,23 @@ func TestHelp(t *testing.T) {
 	}
 	assertLineWidth(t, out, 100)
 
-	out, err = execRoot(t, "all", "down", "--help")
+	out, err = execRoot(t, "boxes", "--help")
 	if err != nil {
-		t.Fatalf("bsb all down --help: %v", err)
+		t.Fatalf("bsb boxes --help: %v", err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"--yes", "non-interactive use requires --yes", "Dry-run never prompts"} {
+	for _, want := range []string{"boxes [box]", "embedded spec JSON"} {
 		if !strings.Contains(normalized, want) {
-			t.Errorf("all down help missing %q:\n%s", want, out)
+			t.Errorf("boxes help missing %q:\n%s", want, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
 }
 
 func TestHelpBodyTextUsesTerminalForeground(t *testing.T) {
-	// TestMain disables color globally; re-enable it for this regression case.
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR_FORCE", "1")
-
-	out, err := execRoot(t, testBox(t), "up", "--help")
+	out, err := execRoot(t, "up", "--help")
 	if err != nil {
 		t.Fatalf("up help: %v", err)
 	}
@@ -402,16 +468,16 @@ func TestVersion(t *testing.T) {
 
 func TestShowSpec(t *testing.T) {
 	box := testBox(t)
-	out, err := execRoot(t, box, "--show-spec")
+	out, err := execRoot(t, "boxes", box)
 	if err != nil {
-		t.Fatalf("bsb %s --show-spec: %v", box, err)
+		t.Fatalf("bsb boxes %s: %v", box, err)
 	}
 	want, err := spec.JSON(box)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out != string(want) {
-		t.Errorf("show-spec output differs from the embedded spec of %s", box)
+		t.Errorf("box spec output differs from the embedded spec of %s", box)
 	}
 }
 
@@ -430,12 +496,7 @@ func TestLsFormatCommands(t *testing.T) {
 	}
 	oneRow := name + "\t" + box + "\t" + metaJSON + "\tUp 2 hours"
 	twoRows := oneRow + "\nbsb-other-old-c0ffee00\tother\t<no value>\tExited (0) 3 days ago"
-
-	dir := t.TempDir()
-	log := filepath.Join(dir, "calls")
-	script := `#!/bin/sh
-printf '%s\n' "$*" >> "$BSB_TEST_LOG"
-if [ "$1" = container ] && [ "$2" = ls ]; then
+	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
   if [ "${FAKE_PODMAN_CODE:-0}" -ne 0 ]; then
     exit "$FAKE_PODMAN_CODE"
   fi
@@ -443,63 +504,63 @@ if [ "$1" = container ] && [ "$2" = ls ]; then
   exit 0
 fi
 exit 99
-`
-	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("BSB_TEST_LOG", log)
+`)
 
 	cases := []struct {
-		name         string
-		rows         string
-		podmanCode   string
-		args         []string
-		want         string
-		wantContains []string
-		wantCode     int
-		wantErr      string
-		wantQuery    bool
+		name          string
+		rows          string
+		podmanCode    string
+		args          []string
+		want          string
+		wantContains  []string
+		wantCode      int
+		wantErr       string
+		wantQuery     bool
+		wantBoxFilter bool
 	}{
 		{
-			name: "box default unchanged", rows: oneRow, args: []string{box, "ls"},
+			name: "box default", rows: oneRow, args: []string{"ls", box},
 			want:      name + "\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
-			wantQuery: true,
+			wantQuery: true, wantBoxFilter: true,
 		},
 		{
-			name: "box quiet names", rows: oneRow, args: []string{box, "ls", "--format", "{{.Name}}"},
-			want: name + "\n", wantQuery: true,
+			name: "box quiet names", rows: oneRow, args: []string{"ls", box, "--format", "{{.Name}}"},
+			want: name + "\n", wantQuery: true, wantBoxFilter: true,
 		},
 		{
 			name: "verbose uses command error writer", rows: oneRow,
-			args:         []string{"--verbose", box, "ls", "--format", "{{.Name}}"},
+			args:         []string{"--verbose", "ls", box, "--format", "{{.Name}}"},
 			wantContains: []string{name, "podman container ls", "-> exit 0"},
-			wantQuery:    true,
+			wantQuery:    true, wantBoxFilter: true,
 		},
 		{
-			name: "all default unchanged", rows: twoRows, args: []string{"all", "ls"},
+			name: "bare ls defaults to all", rows: twoRows, args: []string{"ls"},
+			want: box + " " + name + "\nother bsb-other-old-c0ffee00\n", wantQuery: true,
+		},
+		{
+			name: "explicit all matches bare ls", rows: twoRows, args: []string{"ls", "all"},
 			want: box + " " + name + "\nother bsb-other-old-c0ffee00\n", wantQuery: true,
 		},
 		{
 			name: "all custom fields", rows: twoRows,
-			args:      []string{"all", "ls", "--format", "{{.Box}} {{.Name}} {{.Status}}"},
+			args:      []string{"ls", "all", "--format", "{{.Box}} {{.Name}} {{.Status}}"},
 			want:      box + " " + name + " Up 2 hours\nother bsb-other-old-c0ffee00 Exited (0) 3 days ago\n",
 			wantQuery: true,
 		},
 		{
-			name: "invalid template", rows: oneRow, args: []string{box, "ls", "--format", "{{"},
+			name: "invalid template", rows: oneRow, args: []string{"ls", box, "--format", "{{"},
 			wantCode: 2, wantErr: "invalid --format",
 		},
 		{
-			name: "unknown field", rows: oneRow, args: []string{"all", "ls", "--format", "{{.Missing}}"},
+			name: "unknown field", rows: oneRow, args: []string{"ls", "all", "--format", "{{.Missing}}"},
 			wantCode: 2, wantErr: "Missing", wantQuery: true,
 		},
 		{
-			name: "box query failure", rows: oneRow, podmanCode: "7", args: []string{box, "ls"},
-			wantCode: 1, wantErr: "list containers for box " + box, wantQuery: true,
+			name: "box query failure", rows: oneRow, podmanCode: "7", args: []string{"ls", box},
+			wantCode: 1, wantErr: "list containers for box " + box, wantQuery: true, wantBoxFilter: true,
 		},
 		{
-			name: "all query failure", rows: twoRows, podmanCode: "7", args: []string{"all", "ls"},
+			name: "all query failure", rows: twoRows, podmanCode: "7", args: []string{"ls"},
 			wantCode: 1, wantErr: "list all containers", wantQuery: true,
 		},
 	}
@@ -507,9 +568,7 @@ exit 99
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAKE_LS_ROWS", tc.rows)
 			t.Setenv("FAKE_PODMAN_CODE", tc.podmanCode)
-			if err := os.WriteFile(log, nil, 0o644); err != nil {
-				t.Fatal(err)
-			}
+			resetCalls(t, log)
 			out, err := execRoot(t, tc.args...)
 			if got := exitCode(err); got != tc.wantCode {
 				t.Fatalf("exit code = %d, want %d (err %v); output:\n%s", got, tc.wantCode, err, out)
@@ -527,86 +586,139 @@ exit 99
 			} else if out != tc.want {
 				t.Errorf("output =\n%q\nwant\n%q", out, tc.want)
 			}
-			data, readErr := os.ReadFile(log)
-			if readErr != nil {
-				t.Fatal(readErr)
+			calls := readCalls(t, log)
+			if tc.wantQuery && !strings.Contains(calls, psLsFormat) {
+				t.Errorf("podman calls do not use the shared listing format:\n%s", calls)
 			}
-			if tc.wantQuery && !strings.Contains(string(data), psLsFormat) {
-				t.Errorf("podman calls do not use the shared listing format:\n%s", data)
+			if tc.wantQuery && !strings.Contains(calls, "label=app=bsb") {
+				t.Errorf("listing lost ownership filter:\n%s", calls)
 			}
-			if !tc.wantQuery && len(data) != 0 {
-				t.Errorf("invalid template ran podman:\n%s", data)
+			if tc.wantBoxFilter && !strings.Contains(calls, "label=box="+box) {
+				t.Errorf("box listing lost box filter:\n%s", calls)
+			}
+			if !tc.wantQuery && len(calls) != 0 {
+				t.Errorf("invalid template ran podman:\n%s", calls)
 			}
 		})
 	}
 }
 
 func TestCompletion(t *testing.T) {
-	box := testBox(t)
-
-	// the root completes the box names and "all"
 	out, err := execRoot(t, "__complete", "")
 	if err != nil {
 		t.Fatalf("__complete root: %v", err)
 	}
-	for _, b := range append(spec.Boxes(), "all", "boxes") {
-		if !strings.Contains(out, b) {
-			t.Errorf("root completion missing %q", b)
-		}
+	requireCandidates(t, out, "up", "down", "enter", "exec", "ls", "boxes")
+	if slices.Contains(completionCandidates(out), "all") {
+		t.Errorf("root completion unexpectedly offers the global selector all:\n%s", out)
 	}
 
-	// a box completes its subcommands
-	out, err = execRoot(t, "__complete", box, "")
+	out, err = execRoot(t, "__complete", "up", "")
 	if err != nil {
-		t.Fatalf("__complete box: %v", err)
+		t.Fatalf("__complete up: %v", err)
 	}
-	for _, sub := range []string{"up", "down", "enter", "exec", "ls"} {
-		if !strings.Contains(out, sub) {
-			t.Errorf("box %s completion missing %q", box, sub)
-		}
+	requireCandidates(t, out, spec.Boxes()...)
+
+	out, err = execRoot(t, "__complete", "ls", "")
+	if err != nil {
+		t.Fatalf("__complete ls: %v", err)
+	}
+	requireCandidates(t, out, append(spec.Boxes(), "all")...)
+
+	out, err = execRoot(t, "__complete", "boxes", "")
+	if err != nil {
+		t.Fatalf("__complete boxes: %v", err)
+	}
+	requireCandidates(t, out, spec.Boxes()...)
+	if slices.Contains(completionCandidates(out), "all") {
+		t.Errorf("boxes completion unexpectedly offers all:\n%s", out)
+	}
+}
+
+func TestGlobalRefCompletion(t *testing.T) {
+	box := testBox(t)
+	name := "bsb-" + box + "-proj-a1b2c3d4"
+	other := "bsb-other-proj-e5f6a7b8"
+	metaJSON, err := meta.Encode(meta.Meta{Version: meta.Version, Project: "/home/u/proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := name + "\t" + metaJSON + "\tUp 2 hours\n" + other + "\t<no value>\tExited (0) 3 days ago"
+	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_COMPLETION_ROWS"
+  exit 0
+fi
+exit 99
+`)
+	t.Setenv("FAKE_COMPLETION_ROWS", rows)
+
+	out, err := execRoot(t, "__complete", "down", "")
+	if err != nil {
+		t.Fatalf("__complete down: %v", err)
+	}
+	requireCandidates(t, out, "all", name, other)
+	if calls := readCalls(t, log); !strings.Contains(calls, "label=app=bsb") {
+		t.Errorf("global completion lost ownership filter:\n%s", calls)
 	}
 
-	// all completes only down and ls
-	out, err = execRoot(t, "__complete", "all", "")
+	out, err = execRoot(t, "__complete", "enter", "")
 	if err != nil {
-		t.Fatalf("__complete all: %v", err)
+		t.Fatalf("__complete enter: %v", err)
 	}
-	for _, sub := range []string{"down", "ls"} {
-		if !strings.Contains(out, sub) {
-			t.Errorf("all completion missing %q", sub)
-		}
+	requireCandidates(t, out, name, other)
+	if slices.Contains(completionCandidates(out), "all") {
+		t.Errorf("enter completion unexpectedly offers all:\n%s", out)
 	}
-	for _, unwanted := range []string{"up", "enter", "exec"} {
-		if strings.Contains(out, unwanted) {
-			t.Errorf("all completion unexpectedly offers %q", unwanted)
-		}
+
+	resetCalls(t, log)
+	out, err = execRoot(t, "__complete", "enter", name, "")
+	if err != nil {
+		t.Fatalf("__complete enter later arg: %v", err)
+	}
+	if calls := readCalls(t, log); calls != "" {
+		t.Errorf("later enter arg queried podman:\n%s", calls)
+	}
+	if !strings.Contains(out, ":4") {
+		t.Errorf("later enter arg did not disable file completion:\n%s", out)
+	}
+
+	out, err = execRoot(t, "__complete", "exec", "")
+	if err != nil {
+		t.Fatalf("__complete exec: %v", err)
+	}
+	requireCandidates(t, out, name, other)
+
+	resetCalls(t, log)
+	out, err = execRoot(t, "__complete", "exec", name, "")
+	if err != nil {
+		t.Fatalf("__complete exec later arg: %v", err)
+	}
+	if calls := readCalls(t, log); calls != "" {
+		t.Errorf("later exec arg queried podman:\n%s", calls)
+	}
+	if !strings.Contains(out, ":0") {
+		t.Errorf("later exec arg did not use default file completion:\n%s", out)
 	}
 }
 
 func TestFlagScoping(t *testing.T) {
-	box := testBox(t)
 	root := newRootCmd()
-	boxCmd := findSub(t, root, box)
-
 	for _, flag := range []string{"dry-run", "verbose"} {
 		if root.PersistentFlags().Lookup(flag) == nil {
 			t.Errorf("root missing persistent flag --%s", flag)
 		}
 	}
-	if boxCmd.Flags().Lookup("show-spec") == nil {
-		t.Errorf("box group missing flag --show-spec")
-	}
-
-	upCmd := findSub(t, boxCmd, "up")
+	upCmd := findSub(t, root, "up")
 	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
 		if upCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("up missing flag --%s", flag)
 		}
 	}
-
-	// Container commands complete refs and have no lifecycle flags.
+	if upCmd.ValidArgsFunction == nil {
+		t.Error("up missing box completion")
+	}
 	for _, sub := range []string{"down", "enter", "exec"} {
-		subCmd := findSub(t, boxCmd, sub)
+		subCmd := findSub(t, root, sub)
 		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "yes", "recreate"} {
 			if subCmd.Flags().Lookup(flag) != nil {
 				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
@@ -616,31 +728,21 @@ func TestFlagScoping(t *testing.T) {
 			t.Errorf("%s missing ValidArgsFunction for ref completion", sub)
 		}
 	}
-
-	execCmd := findSub(t, boxCmd, "exec")
+	execCmd := findSub(t, root, "exec")
 	for _, flag := range []string{"interactive", "tty"} {
 		if execCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("exec missing flag --%s", flag)
 		}
 	}
-
-	lsCmd := findSub(t, boxCmd, "ls")
+	lsCmd := findSub(t, root, "ls")
 	if lsCmd.Flags().Lookup("format") == nil {
 		t.Error("ls missing flag --format")
 	}
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
-		if lsCmd.Flags().Lookup(flag) != nil {
-			t.Errorf("ls unexpectedly has flag --%s", flag)
-		}
+	if lsCmd.ValidArgsFunction == nil {
+		t.Error("ls missing selector completion")
 	}
-
-	allCmd := findSub(t, root, "all")
-	allDownCmd := findSub(t, allCmd, "down")
-	if allDownCmd.Flags().Lookup("yes") == nil {
-		t.Error("all down missing flag --yes")
-	}
-	if allLsCmd := findSub(t, allCmd, "ls"); allLsCmd.Flags().Lookup("format") == nil {
-		t.Error("all ls missing flag --format")
+	if boxesCmd := findSub(t, root, "boxes"); boxesCmd.Flags().Lookup("show-spec") != nil {
+		t.Error("boxes still has the old show-spec flag")
 	}
 }
 
@@ -657,7 +759,7 @@ func TestExecCommandArgsPassThrough(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := newRootCmd()
-			cmd := findSub(t, findSub(t, root, testBox(t)), "exec")
+			cmd := findSub(t, root, "exec")
 			if err := cmd.ParseFlags(tc.args); err != nil {
 				t.Fatal(err)
 			}
@@ -685,12 +787,8 @@ func TestExecCommandArgsPassThrough(t *testing.T) {
 func TestExecCommandTraversal(t *testing.T) {
 	box := testBox(t)
 	name := "bsb-" + box + "-proj-1de05146"
-	dir := t.TempDir()
-	log := filepath.Join(dir, "calls")
-	script := `#!/bin/sh
-printf '%s\n' "$*" >> "$BSB_TEST_LOG"
-if [ "$1" = container ] && [ "$2" = ls ]; then
-  printf '%s\n' "$FAKE_NAME"
+	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROW"
 elif [ "$1" = container ] && [ "$2" = inspect ]; then
   printf 'true\n'
 elif [ "$1" = exec ]; then
@@ -698,40 +796,159 @@ elif [ "$1" = exec ]; then
 else
   exit 99
 fi
-`
-	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("BSB_TEST_LOG", log)
-	t.Setenv("FAKE_NAME", name)
-
-	cases := []struct {
+`)
+	t.Setenv("FAKE_LS_ROW", name+"\t"+box+"\t<no value>\tUp 2 hours")
+	for _, tc := range []struct {
 		name     string
 		code     string
 		wantCode int
 	}{
 		{name: "success", code: "0", wantCode: 0},
 		{name: "command failure", code: "7", wantCode: 7},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAKE_EXEC_CODE", tc.code)
-			if err := os.WriteFile(log, nil, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			_, err := execRoot(t, box, "exec", "1de05146", "--", "sh", "-c", "true")
+			resetCalls(t, log)
+			_, err := execRoot(t, "exec", "1de05146", "--", "sh", "-c", "true")
 			if got := exitCode(err); got != tc.wantCode {
 				t.Errorf("exec exit code = %d, want %d (err %v)", got, tc.wantCode, err)
 			}
-			data, err := os.ReadFile(log)
-			if err != nil {
-				t.Fatal(err)
+			calls := readCalls(t, log)
+			if !strings.Contains(calls, "label=app=bsb") {
+				t.Errorf("global exec lost ownership filter:\n%s", calls)
 			}
-			if !strings.Contains(string(data), "exec "+name+" sh -c true") {
-				t.Errorf("podman calls =\n%s", data)
+			if !strings.Contains(calls, "exec "+name+" sh -c true") {
+				t.Errorf("podman calls =\n%s", calls)
 			}
 		})
+	}
+}
+
+func TestGlobalDownAndEnter(t *testing.T) {
+	box := testBox(t)
+	name := "bsb-" + box + "-proj-a1b2c3d4"
+	metaJSON, err := meta.Encode(meta.Meta{Version: meta.Version, Project: "/home/u/proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROWS"
+  exit 0
+fi
+if [ "$1" = container ] && [ "$2" = inspect ]; then
+  case "$*" in
+    *State.Running*) printf 'true\n' ;;
+    *bsb.meta*) printf '%s\n' "$FAKE_META" ;;
+    *) exit 98 ;;
+  esac
+  exit 0
+fi
+if [ "$1" = rm ] || [ "$1" = exec ]; then
+  exit 0
+fi
+exit 99
+`)
+	t.Run("down suffix uses global ownership and exact name", func(t *testing.T) {
+		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t<no value>\tUp 2 hours\nbsb-other-other-e5f6a7b8\tother\t<no value>\tExited")
+		t.Setenv("BSB_APP", "stale")
+		loaded, loadErr := spec.Load(box)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		resetCalls(t, log)
+		_, err := execRoot(t, "down", "a1b2c3d4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := readCalls(t, log)
+		wantRemoval := "rm -f " + name + "\tBSB_APP=" + loaded.AppName
+		if !strings.Contains(calls, "label=app=bsb") || !strings.Contains(calls, wantRemoval) {
+			t.Errorf("podman calls missing ownership filter or resolved app env %q:\n%s", wantRemoval, calls)
+		}
+	})
+	t.Run("down rejects cross box ambiguity", func(t *testing.T) {
+		t.Setenv("FAKE_LS_ROWS", "bsb-vibe-a-deadbeef\tvibe\t<no value>\tUp\nbsb-opencode-b-deadbeef\topencode\t<no value>\tUp")
+		resetCalls(t, log)
+		_, err := execRoot(t, "down", "deadbeef")
+		if got := exitCode(err); got != 2 {
+			t.Fatalf("exit code = %d, want 2 (err %v)", got, err)
+		}
+		if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
+			t.Errorf("ambiguous ref removed a container:\n%s", calls)
+		}
+	})
+	t.Run("down does not resolve an unlisted full name", func(t *testing.T) {
+		t.Setenv("FAKE_LS_ROWS", "bsb-other-other-e5f6a7b8\tother\t<no value>\tUp")
+		resetCalls(t, log)
+		_, err := execRoot(t, "down", name)
+		if got := exitCode(err); got != 2 {
+			t.Fatalf("exit code = %d, want 2 (err %v)", got, err)
+		}
+		calls := readCalls(t, log)
+		if !strings.Contains(calls, "label=app=bsb") || strings.Contains(calls, "rm -f") {
+			t.Errorf("podman calls =\n%s", calls)
+		}
+	})
+	t.Run("enter loads resolved box and preserves marker", func(t *testing.T) {
+		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t"+metaJSON+"\tUp 2 hours")
+		t.Setenv("FAKE_META", metaJSON)
+		resetCalls(t, log)
+		_, err := execRoot(t, "enter", "a1b2c3d4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := readCalls(t, log)
+		for _, want := range []string{"exec -i -e BSB_ENTRYPOINT=1", "-w /home/u/proj", "entrypoint"} {
+			if !strings.Contains(calls, want) {
+				t.Errorf("podman calls missing %q:\n%s", want, calls)
+			}
+		}
+	})
+}
+
+func TestDownAllNonInteractiveForbidden(t *testing.T) {
+	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_NAMES"
+  exit 0
+fi
+if [ "$1" = rm ]; then
+  exit 0
+fi
+exit 99
+`)
+	box := testBox(t)
+	rows := "bsb-" + box + "-a-1\t" + box + "\t<no value>\tUp\n" +
+		"bsb-" + box + "-b-2\t" + box + "\t<no value>\tUp"
+	t.Setenv("FAKE_NAMES", rows)
+
+	resetCalls(t, log)
+	_, err := execRoot(t, "down", "all")
+	if got := exitCode(err); got != 2 {
+		t.Fatalf("non-interactive down all exit = %d, want 2 (err %v)", got, err)
+	}
+	if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
+		t.Errorf("non-interactive down all removed containers:\n%s", calls)
+	}
+
+	resetCalls(t, log)
+	_, err = execRoot(t, "down", "all", "--yes")
+	if got := exitCode(err); got != 2 {
+		t.Fatalf("down all --yes exit = %d, want 2 (err %v)", got, err)
+	}
+	if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
+		t.Errorf("down all --yes removed containers:\n%s", calls)
+	}
+
+	resetCalls(t, log)
+	out, err := execRoot(t, "--dry-run", "down", "all")
+	if err != nil {
+		t.Fatalf("dry-run down all: %v", err)
+	}
+	if !strings.Contains(out, "podman rm -f") {
+		t.Errorf("dry-run output missing removals:\n%s", out)
+	}
+	if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
+		t.Errorf("dry-run removed containers:\n%s", calls)
 	}
 }
 
@@ -761,9 +978,8 @@ func TestDryRunFlagModes(t *testing.T) {
 }
 
 func TestDryRunFlagRejectsInvalidMode(t *testing.T) {
-	box := testBox(t)
 	for _, value := range []string{"bogus", ""} {
-		_, err := execRoot(t, "--dry-run="+value, box, "ls")
+		_, err := execRoot(t, "--dry-run="+value, "ls")
 		if !errors.Is(err, errUsage) {
 			t.Errorf("--dry-run=%s error = %v, want errUsage", value, err)
 		}

@@ -10,15 +10,34 @@ import (
 	"bsb/internal/spec"
 )
 
-// newBoxesCmd builds the root command that lists the configured boxes.
+// newBoxesCmd lists configured box names, or prints one box's embedded spec
+// when given a box arg.
 func newBoxesCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "boxes",
-		Short: "List configured boxes, sorted alphabetically",
-		Args:  usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "boxes [box]",
+		Short: "List configured boxes or print one box spec",
+		Long:  "List configured box names sorted alphabetically, or print the embedded spec JSON of the given box.",
+		Args: usageArgs(cobra.MatchAll(
+			cobra.MaximumNArgs(1),
+			validateBoxArg,
+		)),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return completeBoxNames(toComplete), cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rejectNoopOutputFlags(cmd); err != nil {
 				return err
+			}
+			if len(args) == 1 {
+				data, err := spec.JSON(args[0])
+				if err != nil {
+					return err
+				}
+				fmt.Fprint(cmd.OutOrStdout(), string(data))
+				return nil
 			}
 			return writeBoxes(cmd.OutOrStdout(), spec.Boxes())
 		},

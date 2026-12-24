@@ -70,9 +70,13 @@ let
     lib.all (a: a.assertion)
       (evalWith { bsb.boxes."Bad_Name" = { }; }).config.assertions;
   allBoxAssertions = lib.all (a: a.assertion) (evalWith { bsb.boxes.all = { }; }).config.assertions;
-  boxesBoxAssertions =
+  commandNameAssertions =
     lib.all (a: a.assertion)
-      (evalWith { bsb.boxes.boxes = { }; }).config.assertions;
+      (evalWith {
+        bsb.boxes.boxes = { };
+        bsb.boxes.up = { };
+        bsb.boxes.help = { };
+      }).config.assertions;
   spec = ok.config.bsb.boxes.test-box.spec;
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
   hasFishBind = lib.any (b: lib.hasSuffix "/.config/fish" b);
@@ -111,7 +115,7 @@ let
     silentWhenEnabledNoBoxes = builtins.length enabledNoBoxes.config.warnings == 0;
     badBoxNameRejected = !badAssertions;
     allBoxRejected = !allBoxAssertions;
-    boxesBoxRejected = !boxesBoxAssertions;
+    commandNamesAccepted = commandNameAssertions;
     specAppName = spec.appName;
     specPrompt = spec.promptSuffix;
     specHasNoLabel = !(spec ? label);
@@ -145,7 +149,7 @@ let
     silentWhenEnabledNoBoxes = true;
     badBoxNameRejected = true;
     allBoxRejected = true;
-    boxesBoxRejected = true;
+    commandNamesAccepted = true;
     specAppName = "test-box";
     specPrompt = "[test-box] ";
     specHasNoLabel = true;

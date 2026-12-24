@@ -14,13 +14,13 @@ import (
 	"bsb/internal/spec"
 )
 
-// AppLabel marks every bsb-managed container for the "all" subcommands.
+// AppLabel marks every bsb-managed container for global queries and operations.
 const AppLabel = "app=bsb"
 
 // Labels returns the labels every bsb container carries: the app label plus
-// the box name, flat so podman label filters (all down/ls and box listing)
-// can match them, plus the JSON meta payload under bsb.meta, which filters
-// cannot see inside.
+// the box name, flat so podman label filters (global operations and box
+// listing) can match them, plus the JSON meta payload under bsb.meta, which
+// filters cannot see inside.
 func Labels(box, metaJSON string) []string {
 	return []string{AppLabel, "box=" + box, meta.Label + "=" + metaJSON}
 }
@@ -56,10 +56,15 @@ func RemoveArgs(name string) []string {
 	return []string{"rm", "-f", name}
 }
 
-// ListArgs lists containers matching a label filter, one per line in the
-// given format. -a includes stopped ones: "started" boxes, not just running.
-func ListArgs(label, format string) []string {
-	return []string{"container", "ls", "-a", "--filter", "label=" + label, "--format", format}
+// ListArgs lists containers matching label filters, one per line in the given
+// format. Additional labels are ANDed with the first. -a includes stopped
+// ones: "started" boxes, not just running.
+func ListArgs(label, format string, additionalLabels ...string) []string {
+	args := []string{"container", "ls", "-a", "--filter", "label=" + label}
+	for _, additional := range additionalLabels {
+		args = append(args, "--filter", "label="+additional)
+	}
+	return append(args, "--format", format)
 }
 
 // RunArgs builds the detached sandbox start: identity flags, the fixed

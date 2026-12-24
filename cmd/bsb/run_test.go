@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,6 +91,7 @@ func TestMatchContainerRef(t *testing.T) {
 		{"no match", names, "deadbeef", "", true},
 		{"empty list", nil, "a1b2c3d4", "", true},
 		{"ambiguous digest", []string{"bsb-vibe-a-deadbeef", "bsb-vibe-b-deadbeef"}, "deadbeef", "", true},
+		{"cross box ambiguous digest", []string{"bsb-vibe-a-deadbeef", "bsb-opencode-b-deadbeef"}, "deadbeef", "", true},
 	}
 	for _, tc := range cases {
 		got, err := matchContainerRef(tc.names, tc.ref)
@@ -108,8 +110,15 @@ func TestMatchContainerRef(t *testing.T) {
 		}
 	}
 
+	// an exact full name wins even when it is also a suffix of another name
+	exactNames := []string{"bsb-vibe-proj-a1b2c3d4", "prefix-bsb-vibe-proj-a1b2c3d4"}
+	got, err := matchContainerRef(exactNames, exactNames[0])
+	if err != nil || got != exactNames[0] {
+		t.Errorf("exact match = %q, %v, want %q", got, err, exactNames[0])
+	}
+
 	// the ambiguous error lists the candidates so the user can pick one
-	_, err := matchContainerRef([]string{"bsb-vibe-a-deadbeef", "bsb-vibe-b-deadbeef"}, "deadbeef")
+	_, err = matchContainerRef([]string{"bsb-vibe-a-deadbeef", "bsb-vibe-b-deadbeef"}, "deadbeef")
 	if err == nil || !strings.Contains(err.Error(), "ambiguous ref") {
 		t.Errorf("ambiguous error = %v, want ref terminology", err)
 	}
@@ -168,32 +177,41 @@ func TestRunDownAllWithRunner(t *testing.T) {
 		name          string
 		raw           string
 		dryRun        dryRunMode
-		yes           bool
 		confirmResult bool
 		confirmErr    error
+		loadErr       error
 		runCode       int
 		wantCode      int
 		wantConfirm   int
+		wantLoads     int
 		wantRemovals  int
 	}{
 		{name: "no targets"},
-		{name: "confirmation required", raw: names, confirmErr: errDownAllConfirmation, wantCode: 2, wantConfirm: 1},
+		{name: "non interactive forbidden", raw: names, confirmErr: errDownAllConfirmation, wantCode: 2, wantConfirm: 1},
 		{name: "declined", raw: names, wantConfirm: 1},
-		{name: "approved", raw: names, confirmResult: true, wantConfirm: 1, wantRemovals: 2},
-		{name: "yes bypasses prompt", raw: names, yes: true, wantRemovals: 2},
-		{name: "dry run bypasses prompt", raw: names, dryRun: dryRunRO},
-		{name: "removal failure stops", raw: names, confirmResult: true, runCode: 7, wantCode: 7, wantConfirm: 1, wantRemovals: 1},
+		{name: "approved", raw: names, confirmResult: true, wantConfirm: 1, wantLoads: 2, wantRemovals: 2},
+		{name: "dry run bypasses prompt", raw: names, dryRun: dryRunRO, wantLoads: 2},
+		{name: "load failure stops", raw: names, confirmResult: true, loadErr: errors.New("missing spec"), wantCode: 1, wantConfirm: 1, wantLoads: 1},
+		{name: "removal failure stops", raw: names, confirmResult: true, runCode: 7, wantCode: 7, wantConfirm: 1, wantLoads: 1, wantRemovals: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			confirmCalls := 0
+			loadCalls := 0
 			var removals [][]string
 			r := &runner{
 				dryRun: tc.dryRun,
 				out:    &out,
 				queryFn: func(args ...string) (string, error) {
-					return tc.raw, nil
+					if !slices.Contains(args, "label=app=bsb") || !slices.Contains(args, psLsFormat) {
+						t.Errorf("bulk listing lost ownership or box fields: %v", args)
+					}
+					var rows strings.Builder
+					for _, name := range strings.Fields(tc.raw) {
+						fmt.Fprintf(&rows, "%s\tvibe\t<no value>\tUp\n", name)
+					}
+					return rows.String(), nil
 				},
 				confirmDownAllFn: func(count int) (bool, error) {
 					confirmCalls++
@@ -202,16 +220,29 @@ func TestRunDownAllWithRunner(t *testing.T) {
 					}
 					return tc.confirmResult, tc.confirmErr
 				},
+				loadBoxFn: func(box string) error {
+					loadCalls++
+					if box != "vibe" {
+						t.Errorf("loaded box = %q, want vibe", box)
+					}
+					return tc.loadErr
+				},
 				runExitFn: func(args ...string) int {
+					if loadCalls != len(removals)+1 {
+						t.Errorf("removal ran before its box was loaded: loads=%d removals=%d", loadCalls, len(removals))
+					}
 					removals = append(removals, slices.Clone(args))
 					return tc.runCode
 				},
 			}
-			if code := runDownAllWithRunner(r, prog, tc.yes); code != tc.wantCode {
+			if code := runDownAllWithRunner(r, prog); code != tc.wantCode {
 				t.Errorf("runDownAll() code = %d, want %d", code, tc.wantCode)
 			}
 			if confirmCalls != tc.wantConfirm {
 				t.Errorf("confirmation calls = %d, want %d", confirmCalls, tc.wantConfirm)
+			}
+			if loadCalls != tc.wantLoads {
+				t.Errorf("box loads = %d, want %d", loadCalls, tc.wantLoads)
 			}
 			if len(removals) != tc.wantRemovals {
 				t.Fatalf("removals = %v, want %d", removals, tc.wantRemovals)
@@ -237,6 +268,7 @@ func TestRunExecWithRunner(t *testing.T) {
 		interactive bool
 		tty         bool
 		dryRun      dryRunMode
+		loadErr     error
 		runCode     int
 		wantCode    int
 		wantArgs    []string
@@ -247,18 +279,23 @@ func TestRunExecWithRunner(t *testing.T) {
 		{name: "command exit code", running: "true", runCode: 7, wantCode: 7, wantArgs: defaultArgs},
 		{name: "not running", running: "false", wantCode: 1},
 		{name: "inspect failure", inspectErr: errors.New("storage failure"), wantCode: 1},
+		{name: "load box failure", running: "true", loadErr: errors.New("missing spec"), wantCode: 1},
 		{name: "dry run", running: "true", dryRun: dryRunLive, wantOut: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			var gotArgs []string
+			loadedBox := ""
 			r := &runner{
 				dryRun: tc.dryRun,
 				out:    &out,
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
-						return name, nil
+						if !slices.Contains(args, "label=app=bsb") {
+							t.Errorf("global resolution lost ownership filter: %v", args)
+						}
+						return name + "\tvibe\t<no value>\tUp 2 hours", nil
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
 						return tc.running, tc.inspectErr
@@ -266,12 +303,19 @@ func TestRunExecWithRunner(t *testing.T) {
 					t.Fatalf("unexpected query: %v", args)
 					return "", nil
 				},
+				loadBoxFn: func(box string) error {
+					loadedBox = box
+					return tc.loadErr
+				},
 				runExitFn: func(args ...string) int {
+					if loadedBox != "vibe" {
+						t.Errorf("exec ran before resolved box was loaded: %q", loadedBox)
+					}
 					gotArgs = slices.Clone(args)
 					return tc.runCode
 				},
 			}
-			if code := runExecWithRunner(r, prog, "vibe", "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
+			if code := runExecWithRunner(r, prog, "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
 				t.Errorf("runExec() code = %d, want %d", code, tc.wantCode)
 			}
 			if tc.wantArgs != nil {

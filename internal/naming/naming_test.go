@@ -191,13 +191,16 @@ func TestResolve(t *testing.T) {
 }
 
 func TestValidBox(t *testing.T) {
-	valid := []string{"example", "a", "a-b-c", "box2", "0-1"}
+	valid := []string{
+		"example", "a", "a-b-c", "box2", "0-1",
+		"boxes", "up", "down", "enter", "exec", "ls", "entrypoint", "help", "completion",
+	}
 	for _, b := range valid {
 		if !ValidBox(b) {
 			t.Errorf("ValidBox(%q) = false, want true", b)
 		}
 	}
-	invalid := []string{"", "A", "Box", "a_b", "a b", "a/b", "-", "..", "café", "all", "boxes"}
+	invalid := []string{"", "A", "Box", "a_b", "a b", "a/b", "-", "..", "café", "all"}
 	for _, b := range invalid {
 		if ValidBox(b) {
 			t.Errorf("ValidBox(%q) = true, want false", b)
