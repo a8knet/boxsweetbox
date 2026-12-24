@@ -17,6 +17,9 @@ func newBoxesCmd() *cobra.Command {
 		Short: "List configured boxes, sorted alphabetically",
 		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := rejectNoopOutputFlags(cmd); err != nil {
+				return err
+			}
 			return writeBoxes(cmd.OutOrStdout(), spec.Boxes())
 		},
 	}

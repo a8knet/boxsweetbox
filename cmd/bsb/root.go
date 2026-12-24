@@ -40,6 +40,17 @@ func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
 	}
 }
 
+// rejectNoopOutputFlags rejects output flags on execution paths that do not
+// use them. Help and completion bypass these RunE checks by convention.
+func rejectNoopOutputFlags(cmd *cobra.Command) error {
+	for _, name := range []string{"dry-run", "verbose"} {
+		if cmd.Root().PersistentFlags().Changed(name) {
+			return usageError{fmt.Errorf("--%s is not supported by %s", name, cmd.CommandPath())}
+		}
+	}
+	return nil
+}
+
 // dryRunMode controls whether a command previews its podman mutations and how
 // much host state that preview may inspect or realize.
 type dryRunMode string
@@ -123,6 +134,9 @@ func newEntrypointCmd() *cobra.Command {
 		Hidden: true,
 		Args:   usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := rejectNoopOutputFlags(cmd); err != nil {
+				return err
+			}
 			return entrypoint.Run()
 		},
 	}
@@ -152,6 +166,9 @@ func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if showSpec {
+				if err := rejectNoopOutputFlags(cmd); err != nil {
+					return err
+				}
 				data, err := spec.JSON(box)
 				if err != nil {
 					return err
@@ -181,20 +198,21 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var recreate bool
 
 	cmd := &cobra.Command{
-		Use:   "up [dir...]",
+		Use:   "up <project> [extra-dir...]",
 		Short: "Ensure the box container is running",
 		Long: "Create and start the box container for the given project dirs, reuse it when already running, " +
 			"or recreate it when stopped, without attaching. " +
-			"The first dir is the project and workdir; only its devShell is used by default. " +
+			"The project dir is required explicitly; bsb never defaults to the current directory. " +
+			"It is the workdir, and only its devShell is used by default. " +
 			"Additional dirs are plain mounts unless selected with --devshell. " +
-			"The container name derives from the first dir; other settings form a configuration revision. " +
+			"The container name derives from the project dir; other settings form a configuration revision. " +
 			"If an existing container has a different revision, up stops; rerun with --recreate to replace it. " +
 			"Prints the container name on success; pass it as a ref to enter, exec, or down. " +
 			containerRefHelp + " " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
 			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
-		Args: cobra.ArbitraryArgs,
+		Args: usageArgs(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := loadSpec(box)
 			if err != nil {

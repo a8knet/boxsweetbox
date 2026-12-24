@@ -128,6 +128,69 @@ func TestEntrypointCommand(t *testing.T) {
 	}
 }
 
+func TestNoopOutputFlagScope(t *testing.T) {
+	box := testBox(t)
+	home := t.TempDir()
+	runtimeDir := filepath.Join(home, "runtime")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	t.Setenv("BSB_ENTRYPOINT", "1")
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+
+	rejected := []struct {
+		name     string
+		args     []string
+		wantFlag string
+	}{
+		{name: "boxes dry-run", args: []string{"boxes", "--dry-run"}, wantFlag: "dry-run"},
+		{name: "boxes verbose", args: []string{"--verbose", "boxes"}, wantFlag: "verbose"},
+		{name: "boxes explicit false", args: []string{"boxes", "--verbose=false"}, wantFlag: "verbose"},
+		{name: "show spec dry-run", args: []string{box, "--show-spec", "--dry-run=ro"}, wantFlag: "dry-run"},
+		{name: "show spec verbose", args: []string{"--verbose", box, "--show-spec"}, wantFlag: "verbose"},
+		{name: "entrypoint dry-run", args: []string{"entrypoint", "--dry-run"}, wantFlag: "dry-run"},
+		{name: "entrypoint verbose", args: []string{"--verbose", "entrypoint"}, wantFlag: "verbose"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := execRoot(t, tc.args...)
+			if !errors.Is(err, errUsage) {
+				t.Fatalf("error = %v, want errUsage", err)
+			}
+			if got := exitCode(err); got != 2 {
+				t.Errorf("exit code = %d, want 2", got)
+			}
+			want := "--" + tc.wantFlag + " is not supported"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want it to contain %q", err, want)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		args []string
+	}{
+		{name: "root help", args: []string{"--verbose"}},
+		{name: "box help", args: []string{"--dry-run", box}},
+		{name: "boxes help", args: []string{"boxes", "--help", "--verbose"}},
+		{name: "entrypoint help", args: []string{"entrypoint", "--help", "--verbose"}},
+		{name: "completion", args: []string{"completion", "bash", "--verbose"}},
+	}
+	for _, tc := range allowed {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := execRoot(t, tc.args...); err != nil {
+				t.Errorf("bsb %v: %v\n%s", tc.args, err, out)
+			}
+		})
+	}
+	if _, err := os.Stat(runtimeDir); !os.IsNotExist(err) {
+		t.Errorf("rejected entrypoint created runtime dir or returned an unexpected stat error: %v", err)
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	box := testBox(t)
 	cases := []struct {
@@ -138,6 +201,7 @@ func TestUsageErrors(t *testing.T) {
 		{"unknown box with subcommand", []string{"bogus", "ls"}},
 		{"unknown subcommand", []string{box, "bogus"}},
 		{"box group takes no dirs", []string{box, "/a"}},
+		{"up needs a project", []string{box, "up"}},
 		{"all does not support up", []string{"all", "up"}},
 		{"all does not support enter", []string{"all", "enter"}},
 		{"all does not support exec", []string{"all", "exec"}},
@@ -228,7 +292,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("exec help missing %q:\n%s", want, out)
 		}
 	}
-	for _, unwanted := range []string{"up [dir...]", "Ensure the box container"} {
+	for _, unwanted := range []string{"up <project>", "Ensure the box container"} {
 		if strings.Contains(normalized, unwanted) {
 			t.Errorf("exec help leaks sibling command text %q:\n%s", unwanted, out)
 		}
@@ -284,6 +348,7 @@ func TestHelp(t *testing.T) {
 	for _, want := range []string{
 		"--devshell", "--recreate", "configuration revision", "only its devShell is used by default",
 		"Additional dirs are plain mounts", "container name on success", "unique dash-aligned suffix",
+		"up <project> [extra-dir...]", "never defaults to the current directory",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)

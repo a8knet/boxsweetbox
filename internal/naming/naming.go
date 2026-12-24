@@ -147,9 +147,10 @@ func Name(box, slug, digest string) string {
 
 // Resolve returns the container name, the canonical primary project (the
 // first argument), and the sorted unique canonical project list for mounts.
-// Every argument must exist; with no arguments it fails because there is no
-// implicit default directory. Only the primary project affects the container
-// name. Secondary project dirs remain in the project list but do not affect it.
+// Every argument must exist. The primary project is always explicit: Resolve
+// never defaults to the process cwd; an empty argument list is a usage error.
+// Only the primary project affects the container name. Secondary project dirs
+// remain in the project list but do not affect it.
 func Resolve(box string, args []string) (name, project string, projects []string, err error) {
 	if !ValidBox(box) {
 		return "", "", nil, fmt.Errorf("%w: invalid box name %q", ErrUsage, box)

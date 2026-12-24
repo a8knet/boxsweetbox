@@ -174,7 +174,7 @@ func TestResolve(t *testing.T) {
 		t.Errorf("reversed name = %q, want %q", reversedName, wantReversedName)
 	}
 
-	// no args: usage error, there is no implicit default directory
+	// no args: usage error; cwd is never an implicit project
 	if _, _, _, err := Resolve("opencode", nil); !errors.Is(err, ErrUsage) {
 		t.Errorf("Resolve(nil) err = %v, want ErrUsage", err)
 	}
