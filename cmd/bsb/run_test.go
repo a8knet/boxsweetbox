@@ -16,6 +16,63 @@ import (
 	"bsb/internal/spec"
 )
 
+func TestRunnerDiagnosticsWriter(t *testing.T) {
+	var out, errOut bytes.Buffer
+	r := &runner{
+		verbose: true,
+		out:     &out,
+		errOut:  &errOut,
+		queryFn: func(args ...string) (string, error) {
+			return "", nil
+		},
+	}
+	if _, err := r.query("container", "ls"); err != nil {
+		t.Fatal(err)
+	}
+	r.showLoad("stream")
+	r.showNix("nix build")
+	for _, want := range []string{"podman container ls", "stream | podman load -q", "nix build", "-> exit 0"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("diagnostics missing %q:\n%s", want, errOut.String())
+		}
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout received diagnostics: %q", out.String())
+	}
+}
+
+func TestRunnerPhaseUsesInjectedDiagnostics(t *testing.T) {
+	var errOut bytes.Buffer
+	ttyCalls := 0
+	r := &runner{
+		errOut: &errOut,
+		errIsTTY: func() bool {
+			ttyCalls++
+			return true
+		},
+	}
+	ran := false
+	r.phase("working", func() { ran = true })
+	if !ran {
+		t.Fatal("phase did not run the function")
+	}
+	if ttyCalls != 1 {
+		t.Errorf("TTY check calls = %d, want 1", ttyCalls)
+	}
+	if !strings.Contains(errOut.String(), "bsb: working...") {
+		t.Errorf("progress output = %q, want it on the injected writer", errOut.String())
+	}
+
+	// A non-file writer defaults to no progress rather than inheriting the
+	// process stderr's terminal status.
+	errOut.Reset()
+	r.errIsTTY = nil
+	r.phase("quiet", func() {})
+	if errOut.Len() != 0 {
+		t.Errorf("non-file writer received progress output: %q", errOut.String())
+	}
+}
+
 func TestMatchContainerID(t *testing.T) {
 	names := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-other-e5f6a7b8"}
 	cases := []struct {

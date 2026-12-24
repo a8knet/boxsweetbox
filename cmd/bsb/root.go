@@ -351,7 +351,7 @@ func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return runLs(prog, box, *dryRun, *verbose, format, cmd.OutOrStdout())
+			return runLs(box, *dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
@@ -400,7 +400,7 @@ func newAllLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			"use bsb <box> ls for per-container details.\n\n" + lsFormatHelp,
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLsAll(prog, *dryRun, *verbose, format, cmd.OutOrStdout())
+			return runLsAll(*dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
@@ -414,7 +414,9 @@ func loadSpec(box string) (spec.Spec, error) {
 	if err != nil {
 		return spec.Spec{}, fmt.Errorf("cannot load spec of box %s: %w", box, err)
 	}
-	exportAppName(s)
+	if err := exportAppName(s); err != nil {
+		return spec.Spec{}, fmt.Errorf("export app name for box %s: %w", box, err)
+	}
 	return s, nil
 }
 
@@ -422,6 +424,9 @@ func loadSpec(box string) (spec.Spec, error) {
 // Helpers podman spawns (e.g. the pasta netns helper) inherit the podman
 // process env, not the container -e env, so the variable must be exported
 // here to reach them.
-func exportAppName(s spec.Spec) {
-	os.Setenv("BSB_APP", s.AppName)
+func exportAppName(s spec.Spec) error {
+	if err := os.Setenv("BSB_APP", s.AppName); err != nil {
+		return fmt.Errorf("set BSB_APP: %w", err)
+	}
+	return nil
 }

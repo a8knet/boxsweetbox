@@ -313,6 +313,9 @@ func TestLsFormatCommands(t *testing.T) {
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$BSB_TEST_LOG"
 if [ "$1" = container ] && [ "$2" = ls ]; then
+  if [ "${FAKE_PODMAN_CODE:-0}" -ne 0 ]; then
+    exit "$FAKE_PODMAN_CODE"
+  fi
   printf '%s\n' "$FAKE_LS_ROWS"
   exit 0
 fi
@@ -325,13 +328,15 @@ exit 99
 	t.Setenv("BSB_TEST_LOG", log)
 
 	cases := []struct {
-		name      string
-		rows      string
-		args      []string
-		want      string
-		wantCode  int
-		wantErr   string
-		wantQuery bool
+		name         string
+		rows         string
+		podmanCode   string
+		args         []string
+		want         string
+		wantContains []string
+		wantCode     int
+		wantErr      string
+		wantQuery    bool
 	}{
 		{
 			name: "box default unchanged", rows: oneRow, args: []string{box, "ls"},
@@ -341,6 +346,12 @@ exit 99
 		{
 			name: "box quiet names", rows: oneRow, args: []string{box, "ls", "--format", "{{.Name}}"},
 			want: name + "\n", wantQuery: true,
+		},
+		{
+			name: "verbose uses command error writer", rows: oneRow,
+			args:         []string{"--verbose", box, "ls", "--format", "{{.Name}}"},
+			wantContains: []string{name, "podman container ls", "-> exit 0"},
+			wantQuery:    true,
 		},
 		{
 			name: "all default unchanged", rows: twoRows, args: []string{"all", "ls"},
@@ -360,10 +371,19 @@ exit 99
 			name: "unknown field", rows: oneRow, args: []string{"all", "ls", "--format", "{{.Missing}}"},
 			wantCode: 2, wantErr: "Missing", wantQuery: true,
 		},
+		{
+			name: "box query failure", rows: oneRow, podmanCode: "7", args: []string{box, "ls"},
+			wantCode: 1, wantErr: "list containers for box " + box, wantQuery: true,
+		},
+		{
+			name: "all query failure", rows: twoRows, podmanCode: "7", args: []string{"all", "ls"},
+			wantCode: 1, wantErr: "list all containers", wantQuery: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAKE_LS_ROWS", tc.rows)
+			t.Setenv("FAKE_PODMAN_CODE", tc.podmanCode)
 			if err := os.WriteFile(log, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -374,6 +394,12 @@ exit 99
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+				}
+			} else if tc.wantContains != nil {
+				for _, want := range tc.wantContains {
+					if !strings.Contains(out, want) {
+						t.Errorf("output missing %q:\n%s", want, out)
+					}
 				}
 			} else if out != tc.want {
 				t.Errorf("output =\n%q\nwant\n%q", out, tc.want)

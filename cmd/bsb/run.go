@@ -25,13 +25,16 @@ import (
 
 // runner executes podman commands, honoring the output modes: dry-run prints
 // each command to out and suppresses podman mutations; verbose prints each
-// command to stderr before running it and its exit code after. Dry-run wins if
-// both are set. RO dry-run also skips Nix realization; live dry-run resolves
-// packages and devShells so its printed PATH and environment are real.
+// command to errOut before running it and its exit code after. errOut defaults
+// to os.Stderr for compatibility with the legacy helpers. Dry-run wins if both
+// are set. RO dry-run also skips Nix realization; live dry-run resolves packages
+// and devShells so its printed PATH and environment are real.
 type runner struct {
 	dryRun           dryRunMode
 	verbose          bool
 	out              io.Writer
+	errOut           io.Writer
+	errIsTTY         func() bool
 	queryFn          func(args ...string) (string, error)
 	runExitFn        func(args ...string) int
 	loadImageFn      func(stream string) int
@@ -42,12 +45,34 @@ type runner struct {
 	revisionFn       func(upConfiguration) (string, error)
 }
 
+func (r *runner) errWriter() io.Writer {
+	if r.errOut != nil {
+		return r.errOut
+	}
+	return os.Stderr
+}
+
+func (r *runner) errIsTerminal() bool {
+	if r.errIsTTY != nil {
+		return r.errIsTTY()
+	}
+	if r.errOut == nil {
+		return stderrIsTTY()
+	}
+	f, ok := r.errOut.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func (r *runner) show(args []string) {
 	switch {
 	case r.dryRun.enabled():
 		printBlock(r.out, args)
 	case r.verbose:
-		podman.PrintArgs(os.Stderr, args)
+		podman.PrintArgs(r.errWriter(), args)
 	}
 }
 
@@ -55,7 +80,7 @@ func (r *runner) showLoad(stream string) {
 	if r.dryRun.enabled() {
 		fmt.Fprintf(r.out, "%s | podman load -q\n\n", stream)
 	} else if r.verbose {
-		fmt.Fprintf(os.Stderr, "%s | podman load -q\n", stream)
+		fmt.Fprintf(r.errWriter(), "%s | podman load -q\n", stream)
 	}
 }
 
@@ -71,14 +96,14 @@ func (r *runner) showNix(line string) bool {
 		fmt.Fprintln(r.out, line)
 		fmt.Fprintln(r.out)
 	} else if r.verbose {
-		fmt.Fprintln(os.Stderr, line)
+		fmt.Fprintln(r.errWriter(), line)
 	}
 	return false
 }
 
 func (r *runner) report(code int) {
 	if r.verbose && !r.dryRun.enabled() {
-		fmt.Fprintf(os.Stderr, "  -> exit %d\n", code)
+		fmt.Fprintf(r.errWriter(), "  -> exit %d\n", code)
 	}
 }
 
@@ -176,10 +201,12 @@ func phaseTo(w io.Writer, progress bool, msg string, fn func()) {
 	fmt.Fprintf(w, "\r%s: %s... %ds\n", prog, msg, int(time.Since(start).Seconds()))
 }
 
-// phase runs fn with progress feedback on stderr, unless verbose or
-// dry-run mode already prints every command, or stderr is not a terminal.
+// phase runs fn with progress feedback on the diagnostic writer, unless
+// verbose or dry-run mode already prints every command, or the writer is not
+// a terminal.
 func (r *runner) phase(msg string, fn func()) {
-	phaseTo(os.Stderr, !r.verbose && !r.dryRun.enabled() && stderrIsTTY(), msg, fn)
+	progress := !r.verbose && !r.dryRun.enabled() && r.errIsTerminal()
+	phaseTo(r.errWriter(), progress, msg, fn)
 }
 
 // matchContainerID finds the unique container among names matching id: an
@@ -446,18 +473,17 @@ func renderLsFormat(out io.Writer, tmpl *template.Template, rows []lsRow) error 
 }
 
 // runLs lists the box's started containers with their meta, all from one
-// podman call. Format errors are usage errors; podman failures keep their
-// existing runtime exit behavior.
-func runLs(prog, box string, dryRun dryRunMode, verbose bool, format string, out io.Writer) error {
+// podman call. Format errors are usage errors; query failures return wrapped
+// errors so the outer CLI boundary prints them once.
+func runLs(box string, dryRun dryRunMode, verbose bool, format string, out, errOut io.Writer) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
 	}
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+	r := &runner{dryRun: dryRun, verbose: verbose, out: out, errOut: errOut}
 	raw, err := r.query(podman.ListArgs("box="+box, psLsFormat)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return exitCodeErr(1)
+		return fmt.Errorf("list containers for box %s: %w", box, err)
 	}
 	rows := parseLsRows(raw)
 	if tmpl == nil {
@@ -472,16 +498,15 @@ func runLs(prog, box string, dryRun dryRunMode, verbose bool, format string, out
 
 // runLsAll lists every bsb-managed container. Its default output remains
 // compact "box container" lines; --format exposes the same rows as runLs.
-func runLsAll(prog string, dryRun dryRunMode, verbose bool, format string, out io.Writer) error {
+func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Writer) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
 	}
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+	r := &runner{dryRun: dryRun, verbose: verbose, out: out, errOut: errOut}
 	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return exitCodeErr(1)
+		return fmt.Errorf("list all containers: %w", err)
 	}
 	rows := parseLsRows(raw)
 	if tmpl == nil {
