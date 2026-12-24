@@ -19,20 +19,23 @@ import (
 	"bsb/internal/spec"
 )
 
-// runner executes podman commands, honoring the output modes: --dry-run
-// prints each command to out and runs nothing; --verbose prints each command
-// to stderr before running it and its exit code after. Dry-run wins if both
-// are set.
+// runner executes podman commands, honoring the output modes: dry-run prints
+// each command to out and suppresses podman mutations; verbose prints each
+// command to stderr before running it and its exit code after. Dry-run wins if
+// both are set. RO dry-run also skips Nix realization; live dry-run resolves
+// packages and devShells so its printed PATH and environment are real.
 type runner struct {
-	dryRun  bool
-	verbose bool
-	out     io.Writer
-	queryFn func(args ...string) (string, error)
+	dryRun        dryRunMode
+	verbose       bool
+	out           io.Writer
+	queryFn       func(args ...string) (string, error)
+	nixResolveFn  func(ref string) ([]string, error)
+	nixPrintEnvFn func(dir, nixpkgsPath string) (data, errOut []byte, err error)
 }
 
 func (r *runner) show(args []string) {
 	switch {
-	case r.dryRun:
+	case r.dryRun.enabled():
 		printBlock(r.out, args)
 	case r.verbose:
 		podman.PrintArgs(os.Stderr, args)
@@ -40,15 +43,32 @@ func (r *runner) show(args []string) {
 }
 
 func (r *runner) showLoad(stream string) {
-	if r.dryRun {
+	if r.dryRun.enabled() {
 		fmt.Fprintf(r.out, "%s | podman load -q\n\n", stream)
 	} else if r.verbose {
 		fmt.Fprintf(os.Stderr, "%s | podman load -q\n", stream)
 	}
 }
 
+// showNix prints a Nix resolution command and reports whether RO dry-run
+// skipped it. The annotation matters: unlike podman queries, realizing a
+// package or evaluating a devShell can write to the Nix store.
+func (r *runner) showNix(line string) bool {
+	if r.dryRun.readOnly() {
+		fmt.Fprintf(r.out, "%s  # skipped: read-only mode\n\n", line)
+		return true
+	}
+	if r.dryRun.enabled() {
+		fmt.Fprintln(r.out, line)
+		fmt.Fprintln(r.out)
+	} else if r.verbose {
+		fmt.Fprintln(os.Stderr, line)
+	}
+	return false
+}
+
 func (r *runner) report(code int) {
-	if r.verbose && !r.dryRun {
+	if r.verbose && !r.dryRun.enabled() {
 		fmt.Fprintf(os.Stderr, "  -> exit %d\n", code)
 	}
 }
@@ -56,7 +76,7 @@ func (r *runner) report(code int) {
 // run executes a mutating command with stdio wired through.
 func (r *runner) run(args ...string) int {
 	r.show(args)
-	if r.dryRun {
+	if r.dryRun.enabled() {
 		return 0
 	}
 	code := podman.RunExit(args...)
@@ -67,7 +87,7 @@ func (r *runner) run(args ...string) int {
 // silent executes a command discarding its output.
 func (r *runner) silent(args ...string) int {
 	r.show(args)
-	if r.dryRun {
+	if r.dryRun.enabled() {
 		return 0
 	}
 	code := podman.RunSilent(args...)
@@ -92,7 +112,7 @@ func (r *runner) query(args ...string) (string, error) {
 // loadImage streams the image tarball into podman load.
 func (r *runner) loadImage(stream string) int {
 	r.showLoad(stream)
-	if r.dryRun {
+	if r.dryRun.enabled() {
 		return 0
 	}
 	code := podman.LoadImage(stream)
@@ -136,7 +156,7 @@ func phaseTo(w io.Writer, progress bool, msg string, fn func()) {
 // phase runs fn with progress feedback on stderr, unless verbose or
 // dry-run mode already prints every command, or stderr is not a terminal.
 func (r *runner) phase(msg string, fn func()) {
-	phaseTo(os.Stderr, !r.verbose && !r.dryRun && stderrIsTTY(), msg, fn)
+	phaseTo(os.Stderr, !r.verbose && !r.dryRun.enabled() && stderrIsTTY(), msg, fn)
 }
 
 // matchContainerID finds the unique container among names matching id: an
@@ -178,7 +198,7 @@ func (r *runner) resolveContainerID(prog, box, id string) (string, int) {
 }
 
 // runStop removes the container resolved from the ID.
-func runStop(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
+func runStop(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	name, code := r.resolveContainerID(prog, box, id)
 	if code != 0 {
@@ -188,7 +208,7 @@ func runStop(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 }
 
 // runStopAll removes every bsb-managed container (label app=bsb).
-func runStopAll(prog string, dryRun, verbose bool, out io.Writer) int {
+func runStopAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	names, err := r.query(podman.ListArgs(podman.AppLabel, "{{.Names}}")...)
 	if err != nil {
@@ -267,7 +287,7 @@ func renderLs(out io.Writer, names []string, metas map[string]meta.Meta) {
 // runLs lists the box's started containers with their meta: ID, project,
 // mounts with modes and packages from the bsb.meta label, all from one
 // podman call.
-func runLs(prog, box string, dryRun, verbose bool, out io.Writer) int {
+func runLs(prog, box string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	raw, err := r.query(podman.ListArgs("box="+box, psMetaFormat)...)
 	if err != nil {
@@ -281,7 +301,7 @@ func runLs(prog, box string, dryRun, verbose bool, out io.Writer) int {
 
 // runLsAll lists every bsb-managed container as "box container" lines, the
 // box taken from each container's box label.
-func runLsAll(prog string, dryRun, verbose bool, out io.Writer) int {
+func runLsAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	lines, err := r.query(podman.ListArgs(podman.AppLabel, `{{.Label "box"}} {{.Names}}`)...)
 	if err != nil {
@@ -297,7 +317,7 @@ func runLsAll(prog string, dryRun, verbose bool, out io.Writer) int {
 
 // runExec attaches to the running container resolved from the ID; the
 // working dir comes from the container's bsb.meta label, written at start.
-func runExec(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
+func runExec(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	name, code := r.resolveContainerID(prog, box, id)
 	if code != 0 {
@@ -334,7 +354,7 @@ func alreadyRunningStopHint(prog, box, name string) string {
 	return fmt.Sprintf("%s %s stop %s", prog, box, name)
 }
 
-func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun, verbose bool, out io.Writer) int {
+func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	return runStartWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
 }
@@ -456,7 +476,7 @@ func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds,
 		// devShell vars go first so spec/envFile entries win on conflict
 		// (podman applies the last -e for a duplicated key)
 		envs = append(devEnv, envs...)
-		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, !r.dryRun)
+		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, !r.dryRun.enabled())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, prog+":", err)
 			return 1
@@ -471,7 +491,7 @@ func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds,
 			return code
 		}
 	}
-	if !r.dryRun {
+	if !r.dryRun.enabled() {
 		// the ID exec and stop take, on both the created and the
 		// already-running path
 		fmt.Fprintln(r.out, name)
@@ -480,9 +500,9 @@ func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds,
 }
 
 // resolvePackages realises each --package name from the pinned nixpkgs and
-// returns the package bin dirs to insert into the container PATH. Resolution
-// runs even in dry-run so the printed PATH is the real one; the nix command
-// itself is shown in dry-run/verbose mode.
+// returns the package bin dirs to insert into the container PATH. Live
+// dry-run resolves too, so its printed PATH is real. RO dry-run prints an
+// annotated command and a placeholder without calling Nix.
 func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]string, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -494,16 +514,19 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 	for _, name := range names {
 		ref := nix.Ref(s.NixpkgsPath, name)
 		line := "nix " + strings.Join(nix.BuildArgs(ref), " ")
-		if r.dryRun {
-			fmt.Fprintln(r.out, line)
-			fmt.Fprintln(r.out)
-		} else if r.verbose {
-			fmt.Fprintln(os.Stderr, line)
+		if r.showNix(line) {
+			extra = append(extra, "<unresolved-package-"+name+">")
+			fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run skipped package %s; PATH contains a placeholder\n", prog, name)
+			continue
 		}
 		var outs []string
 		var resolveErr error
+		resolve := r.nixResolveFn
+		if resolve == nil {
+			resolve = nix.Resolve
+		}
 		r.phase("realizing package "+name, func() {
-			outs, resolveErr = nix.Resolve(ref)
+			outs, resolveErr = resolve(ref)
 		})
 		if resolveErr != nil {
 			return nil, fmt.Errorf("%w (hint: --package takes a top-level nixpkgs attr name, e.g. --package systemd)", resolveErr)
@@ -570,7 +593,8 @@ func mergeDevEnv(env []string, seen map[string]bool, additional []string) []stri
 // in order. The first dir wins on conflicting variables; a dir whose flake has
 // no devShell (or fails to evaluate) is warned about and skipped - it stays a
 // plain bind. Each flake's nixpkgs input is overridden with the spec's pinned
-// (system) nixpkgs so no fresh nixpkgs is fetched.
+// (system) nixpkgs so no fresh nixpkgs is fetched. RO dry-run skips evaluation
+// and returns a PATH placeholder; its environment is necessarily incomplete.
 func resolveDevShells(prog string, s spec.Spec, dirs []string, r *runner) (path, env []string, err error) {
 	seen := map[string]bool{}
 	for _, p := range dirs {
@@ -581,16 +605,19 @@ func resolveDevShells(prog string, s spec.Spec, dirs []string, r *runner) (path,
 			continue
 		}
 		line := "nix " + strings.Join(nix.PrintDevEnvArgs(p, s.NixpkgsPath), " ")
-		if r.dryRun {
-			fmt.Fprintln(r.out, line)
-			fmt.Fprintln(r.out)
-		} else if r.verbose {
-			fmt.Fprintln(os.Stderr, line)
+		if r.showNix(line) {
+			path = append(path, "<unresolved-devshell-"+filepath.Base(p)+">")
+			fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run skipped devShell %s; environment omitted and PATH contains a placeholder\n", prog, p)
+			continue
 		}
 		var data, nixStderr []byte
 		var resolveErr error
+		printEnv := r.nixPrintEnvFn
+		if printEnv == nil {
+			printEnv = nix.PrintDevEnv
+		}
 		r.phase("resolving devShell of "+p, func() {
-			data, nixStderr, resolveErr = nix.PrintDevEnv(p, s.NixpkgsPath)
+			data, nixStderr, resolveErr = printEnv(p, s.NixpkgsPath)
 		})
 		if resolveErr != nil {
 			if errors.Is(resolveErr, exec.ErrNotFound) {

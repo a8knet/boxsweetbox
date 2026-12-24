@@ -328,3 +328,41 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 }
+
+func TestDryRunFlagModes(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want dryRunMode
+	}{
+		{name: "bare defaults to read-only", args: []string{"--dry-run"}, want: dryRunRO},
+		{name: "explicit read-only", args: []string{"--dry-run=ro"}, want: dryRunRO},
+		{name: "explicit live", args: []string{"--dry-run=live"}, want: dryRunLive},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRootCmd()
+			flags := root.PersistentFlags()
+			if err := flags.Parse(tc.args); err != nil {
+				t.Fatalf("Parse(%v): %v", tc.args, err)
+			}
+			got := dryRunMode(flags.Lookup("dry-run").Value.String())
+			if got != tc.want {
+				t.Errorf("Parse(%v) mode = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDryRunFlagRejectsInvalidMode(t *testing.T) {
+	box := testBox(t)
+	for _, value := range []string{"bogus", ""} {
+		_, err := execRoot(t, "--dry-run="+value, box, "ls")
+		if !errors.Is(err, errUsage) {
+			t.Errorf("--dry-run=%s error = %v, want errUsage", value, err)
+		}
+		if got := exitCode(err); got != 2 {
+			t.Errorf("--dry-run=%s exit code = %d, want 2", value, got)
+		}
+	}
+}

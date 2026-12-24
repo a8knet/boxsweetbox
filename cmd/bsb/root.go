@@ -40,13 +40,48 @@ func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
 	}
 }
 
+// dryRunMode controls whether a command previews its podman mutations and how
+// much host state that preview may inspect or realize.
+type dryRunMode string
+
+const (
+	dryRunOff  dryRunMode = ""
+	dryRunRO   dryRunMode = "ro"
+	dryRunLive dryRunMode = "live"
+)
+
+// Set implements pflag.Value. The flag's NoOptDefVal supplies "ro" for a bare
+// --dry-run, so an explicit empty value is rejected like any other bad mode.
+func (m *dryRunMode) Set(value string) error {
+	switch dryRunMode(value) {
+	case dryRunRO, dryRunLive:
+		*m = dryRunMode(value)
+		return nil
+	default:
+		return fmt.Errorf("invalid dry-run mode %q (want ro or live)", value)
+	}
+}
+
+func (m *dryRunMode) String() string {
+	if m == nil {
+		return ""
+	}
+	return string(*m)
+}
+
+func (m *dryRunMode) Type() string { return "mode" }
+
+func (m dryRunMode) enabled() bool  { return m != dryRunOff }
+func (m dryRunMode) readOnly() bool { return m == dryRunRO }
+
 // newRootCmd builds the whole command tree: the root, one group per embedded
 // box, the "all" pseudo-box, and the "boxes" listing command. Boxes are runtime
 // data from the embedded specs, so the tree is generated at startup rather
 // than declared statically; cobra then provides per-subcommand help, usage
 // errors and shell completion natively.
 func newRootCmd() *cobra.Command {
-	var dryRun, verbose, innerMode bool
+	var dryRun dryRunMode
+	var verbose, innerMode bool
 
 	root := &cobra.Command{
 		Use:   prog,
@@ -65,7 +100,8 @@ func newRootCmd() *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	root.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "print the podman commands that would run, one per line, and exit")
+	root.PersistentFlags().Var(&dryRun, "dry-run", "preview: ro (default, read-only) or live (Nix writes); use =MODE")
+	root.PersistentFlags().Lookup("dry-run").NoOptDefVal = "ro"
 	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "print each podman command and exit code (ignored with --dry-run)")
 	root.Flags().BoolVar(&innerMode, "inner", false, "in-container entry point (internal)")
 	_ = root.Flags().MarkHidden("inner")
@@ -97,7 +133,7 @@ func rootArgs(cmd *cobra.Command, args []string) error {
 // --show-spec) plus the start/stop/exec/ls subcommands. The group is runnable
 // so its args validator rejects stray arguments; a non-runnable group would
 // silently print help and exit 0 on "bsb <box> <dir>".
-func newBoxCmd(box string, dryRun, verbose *bool) *cobra.Command {
+func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var showSpec bool
 
 	cmd := &cobra.Command{
@@ -126,7 +162,7 @@ func newBoxCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
+func newStartCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
 
 	cmd := &cobra.Command{
@@ -159,7 +195,7 @@ func newStartCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newStopCmd(box string, dryRun, verbose *bool) *cobra.Command {
+func newStopCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:               "stop <container-id>",
 		Short:             "Remove the container with the given ID",
@@ -207,7 +243,7 @@ func completeContainerIDs(box string) cobra.CompletionFunc {
 	}
 }
 
-func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
+func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "exec <container-id>",
 		Short: "Attach to the running container",
@@ -224,7 +260,7 @@ func newExecCmd(box string, dryRun, verbose *bool) *cobra.Command {
 	}
 }
 
-func newLsCmd(box string, dryRun, verbose *bool) *cobra.Command {
+func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "ls",
 		Short: "List started containers with their meta",
@@ -244,7 +280,7 @@ func newLsCmd(box string, dryRun, verbose *bool) *cobra.Command {
 // container regardless of box and take no project dirs. Like the box groups
 // it is runnable so stray arguments are rejected instead of silently
 // printing help.
-func newAllCmd(dryRun, verbose *bool) *cobra.Command {
+func newAllCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "all",
 		Short: "Act on every bsb container, regardless of box",
@@ -257,7 +293,7 @@ func newAllCmd(dryRun, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newAllStopCmd(dryRun, verbose *bool) *cobra.Command {
+func newAllStopCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
 		Short: "Remove every bsb container",
@@ -268,7 +304,7 @@ func newAllStopCmd(dryRun, verbose *bool) *cobra.Command {
 	}
 }
 
-func newAllLsCmd(dryRun, verbose *bool) *cobra.Command {
+func newAllLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "ls",
 		Short: "List every bsb container",

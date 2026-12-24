@@ -115,7 +115,7 @@ func TestRunStartContainerState(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			r := &runner{
-				dryRun: true,
+				dryRun: dryRunLive,
 				out:    &out,
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 0 && args[0] == "image" {
@@ -420,5 +420,134 @@ func TestMergeDevEnv(t *testing.T) {
 	want := []string{"SHARED=primary", "PRIMARY=1", "ORDER=third", "THIRD=1", "SECOND=1"}
 	if !slices.Equal(env, want) {
 		t.Errorf("mergeDevEnv() = %v, want %v", env, want)
+	}
+}
+
+func TestRunStartReadOnlySkipsNix(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "flake.nix"), []byte("{ }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := exec.Command("sh", "-c", "exit 1").Run()
+	var out bytes.Buffer
+	r := &runner{
+		dryRun: dryRunRO,
+		out:    &out,
+		queryFn: func(args ...string) (string, error) {
+			if len(args) > 0 && args[0] == "image" {
+				return "image", nil
+			}
+			if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+				return "", missing
+			}
+			t.Fatalf("unexpected podman query: %v", args)
+			return "", nil
+		},
+		nixResolveFn: func(string) ([]string, error) {
+			t.Fatal("read-only dry-run called nix.Resolve")
+			return nil, nil
+		},
+		nixPrintEnvFn: func(string, string) ([]byte, []byte, error) {
+			t.Fatal("read-only dry-run called nix.PrintDevEnv")
+			return nil, nil, nil
+		},
+	}
+	s := spec.Spec{
+		AppName:     "bsb-test",
+		Image:       "localhost/test:latest",
+		SandboxPath: "/sandbox/bin",
+		NixpkgsPath: "/nix/store/test-source",
+		EnvPass:     []string{"PATH", "BSB_APP"},
+	}
+	code := runStartWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil)
+	if code != 0 {
+		t.Fatalf("runStart() code = %d, want 0; output:\n%s", code, out.String())
+	}
+	for _, want := range []string{
+		"# skipped: read-only mode",
+		"<unresolved-package-hello>",
+		"<unresolved-devshell-" + filepath.Base(project) + ">",
+		"podman run ",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	if got := strings.Count(out.String(), "# skipped: read-only mode"); got != 2 {
+		t.Errorf("skipped Nix command count = %d, want 2; output:\n%s", got, out.String())
+	}
+}
+
+func TestResolvePackagesLiveDryRun(t *testing.T) {
+	pkg := t.TempDir()
+	bin := filepath.Join(pkg, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	var out bytes.Buffer
+	r := &runner{
+		dryRun: dryRunLive,
+		out:    &out,
+		nixResolveFn: func(ref string) ([]string, error) {
+			called = true
+			if !strings.Contains(ref, "hello") {
+				t.Errorf("resolve ref = %q, want it to contain hello", ref)
+			}
+			return []string{pkg}, nil
+		},
+	}
+	got, err := resolvePackages(prog, spec.Spec{NixpkgsPath: "/nix/store/test-source"}, []string{"hello"}, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Error("live dry-run did not resolve the package")
+	}
+	if want := []string{bin}; !slices.Equal(got, want) {
+		t.Errorf("resolvePackages() = %q, want %q", got, want)
+	}
+	if !strings.Contains(out.String(), "nix ") || strings.Contains(out.String(), "# skipped") {
+		t.Errorf("live dry-run output =\n%s", out.String())
+	}
+}
+
+func TestResolveDevShellsLiveDryRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "flake.nix"), []byte("{ }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc := []byte(`{"variables": {
+		"PATH": {"type": "exported", "value": "/nix/store/aaa-jq/bin:/usr/bin"},
+		"FROM_SHELL": {"type": "exported", "value": "yes"}
+	}}`)
+	called := false
+	var out bytes.Buffer
+	r := &runner{
+		dryRun: dryRunLive,
+		out:    &out,
+		nixPrintEnvFn: func(gotDir, gotNixpkgs string) ([]byte, []byte, error) {
+			called = true
+			if gotDir != dir || gotNixpkgs != "/nix/store/test-source" {
+				t.Errorf("PrintDevEnv args = %q, %q", gotDir, gotNixpkgs)
+			}
+			return doc, nil, nil
+		},
+	}
+	path, env, err := resolveDevShells(prog, spec.Spec{NixpkgsPath: "/nix/store/test-source"}, []string{dir}, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Error("live dry-run did not evaluate the devShell")
+	}
+	if want := []string{"/nix/store/aaa-jq/bin"}; !slices.Equal(path, want) {
+		t.Errorf("devShell path = %q, want %q", path, want)
+	}
+	if want := []string{"FROM_SHELL=yes"}; !slices.Equal(env, want) {
+		t.Errorf("devShell env = %q, want %q", env, want)
+	}
+	if !strings.Contains(out.String(), "nix ") || strings.Contains(out.String(), "# skipped") {
+		t.Errorf("live dry-run output =\n%s", out.String())
 	}
 }
