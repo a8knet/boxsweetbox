@@ -13,22 +13,15 @@ import (
 	"bsb/internal/spec"
 )
 
-// AppLabel marks every bsb-managed container; the "all" subcommands and the
-// prune filter on it.
+// AppLabel marks every bsb-managed container for the "all" subcommands.
 const AppLabel = "app=bsb"
 
 // Labels returns the labels every bsb container carries: the app label plus
-// the box name, flat so podman label filters (all stop/ls, prune, box
-// listing) can match them, plus the JSON meta payload under bsb.meta,
-// which filters cannot see inside.
+// the box name, flat so podman label filters (all stop/ls and box listing)
+// can match them, plus the JSON meta payload under bsb.meta, which filters
+// cannot see inside.
 func Labels(box, metaJSON string) []string {
 	return []string{AppLabel, "box=" + box, meta.Label + "=" + metaJSON}
-}
-
-// PruneArgs reaps leftover stopped bsb containers; running ones are left
-// alone, they may belong to other sessions.
-func PruneArgs() []string {
-	return []string{"container", "prune", "-f", "--filter", "label=" + AppLabel}
 }
 
 // ImageExistsArgs checks whether the sandbox image is already loaded.

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -58,6 +59,94 @@ func TestAlreadyRunningStopHint(t *testing.T) {
 	want := "bsb vibe stop " + name
 	if got := alreadyRunningStopHint(prog, "vibe", name); got != want {
 		t.Errorf("alreadyRunningStopHint() = %q, want %q", got, want)
+	}
+}
+
+func TestRunStartContainerState(t *testing.T) {
+	project := t.TempDir()
+	name, _, _, err := naming.Resolve("vibe", []string{project}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := exec.Command("sh", "-c", "exit 1").Run()
+	storageFailure := exec.Command("sh", "-c", "exit 125").Run()
+
+	cases := []struct {
+		name       string
+		existsErr  error
+		running    string
+		inspectErr error
+		wantCode   int
+		want       []string
+		dontWant   []string
+	}{
+		{
+			name:      "missing creates without prune",
+			existsErr: missing,
+			want:      []string{"podman run "},
+			dontWant:  []string{"prune", "podman rm "},
+		},
+		{
+			name:     "stopped replaces exact container",
+			running:  "false",
+			want:     []string{"podman rm -f " + name, "podman run "},
+			dontWant: []string{"prune"},
+		},
+		{
+			name:     "running reuses container",
+			running:  "true",
+			dontWant: []string{"prune", "podman rm ", "podman run "},
+		},
+		{
+			name:      "exists operational error aborts",
+			existsErr: storageFailure,
+			wantCode:  1,
+			dontWant:  []string{"prune", "podman rm ", "podman run "},
+		},
+		{
+			name:       "inspect operational error aborts",
+			inspectErr: storageFailure,
+			wantCode:   1,
+			dontWant:   []string{"prune", "podman rm ", "podman run "},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &runner{
+				dryRun: true,
+				out:    &out,
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 0 && args[0] == "image" {
+						return "image", nil
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+						return "", tc.existsErr
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						return tc.running, tc.inspectErr
+					}
+					t.Fatalf("unexpected podman query: %v", args)
+					return "", nil
+				},
+			}
+
+			code := runStartWithRunner(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil)
+			if code != tc.wantCode {
+				t.Errorf("runStart() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output missing %q:\n%s", want, out.String())
+				}
+			}
+			for _, unwanted := range tc.dontWant {
+				if strings.Contains(out.String(), unwanted) {
+					t.Errorf("output contains %q:\n%s", unwanted, out.String())
+				}
+			}
+		})
 	}
 }
 

@@ -20,3 +20,18 @@ func TestExitCode(t *testing.T) {
 		t.Errorf("exitCode(boom) = %d, want 1", got)
 	}
 }
+
+func TestIsContainerMissing(t *testing.T) {
+	if err := exec.Command("sh", "-c", "exit 1").Run(); !IsContainerMissing(err) {
+		t.Errorf("IsContainerMissing(exit 1) = false, want true")
+	}
+	if err := exec.Command("sh", "-c", "exit 125").Run(); IsContainerMissing(err) {
+		t.Errorf("IsContainerMissing(exit 125) = true, want false")
+	}
+	if IsContainerMissing(errors.New("boom")) {
+		t.Errorf("IsContainerMissing(boom) = true, want false")
+	}
+	if IsContainerMissing(nil) {
+		t.Errorf("IsContainerMissing(nil) = true, want false")
+	}
+}

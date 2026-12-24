@@ -28,7 +28,6 @@ func TestSimpleArgs(t *testing.T) {
 		got  []string
 		want []string
 	}{
-		{"prune", PruneArgs(), []string{"container", "prune", "-f", "--filter", "label=app=bsb"}},
 		{"image exists", ImageExistsArgs(s.Image), []string{"image", "exists", "localhost/bsb-example-container:latest"}},
 		{"load", LoadArgs(), []string{"load", "-q"}},
 		{"container exists", ContainerExistsArgs("bsb-example-x-1de05146"), []string{"container", "exists", "bsb-example-x-1de05146"}},

@@ -52,6 +52,14 @@ func ExitCode(err error) int {
 	return exitCode(err)
 }
 
+// IsContainerMissing reports whether container exists returned its documented
+// missing-container exit code 1. Storage failures and execution errors do not
+// count as missing.
+func IsContainerMissing(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.ExitCode() == 1
+}
+
 // RunSilent runs podman with args, discarding output, and returns the exit
 // code.
 func RunSilent(args ...string) int {

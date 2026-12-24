@@ -27,6 +27,7 @@ type runner struct {
 	dryRun  bool
 	verbose bool
 	out     io.Writer
+	queryFn func(args ...string) (string, error)
 }
 
 func (r *runner) show(args []string) {
@@ -63,7 +64,7 @@ func (r *runner) run(args ...string) int {
 	return code
 }
 
-// silent executes a command discarding its output (prune, stale rm).
+// silent executes a command discarding its output.
 func (r *runner) silent(args ...string) int {
 	r.show(args)
 	if r.dryRun {
@@ -77,7 +78,13 @@ func (r *runner) silent(args ...string) int {
 // query runs a read-only command and returns its trimmed stdout.
 func (r *runner) query(args ...string) (string, error) {
 	r.show(args)
-	out, err := podman.Query(args...)
+	var out string
+	var err error
+	if r.queryFn != nil {
+		out, err = r.queryFn(args...)
+	} else {
+		out, err = podman.Query(args...)
+	}
 	r.report(podman.ExitCode(err))
 	return out, err
 }
@@ -296,7 +303,12 @@ func runExec(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 	if code != 0 {
 		return code
 	}
-	if running, err := r.query(podman.InspectRunningArgs(name)...); err != nil || running != "true" {
+	running, err := r.query(podman.InspectRunningArgs(name)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
+		return 1
+	}
+	if running != "true" {
 		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, name)
 		return 1
 	}
@@ -324,6 +336,10 @@ func alreadyRunningStopHint(prog, box, name string) string {
 
 func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+	return runStartWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
+}
+
+func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string) int {
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
@@ -388,10 +404,6 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 	}
 	extraPath = append(extraPath, devPath...)
 
-	// reap leftover stopped containers; running ones may belong to other
-	// sessions, so they are left alone
-	r.silent(podman.PruneArgs()...)
-
 	if _, err := r.query(podman.ImageExistsArgs(s.Image)...); err != nil {
 		var code int
 		r.phase("loading image "+s.Image, func() {
@@ -404,12 +416,20 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 
 	start := false
 	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
+		if !podman.IsContainerMissing(err) {
+			fmt.Fprintf(os.Stderr, "%s: cannot check container %s: %v\n", prog, name, err)
+			return 1
+		}
 		start = true
-	} else if running, err := r.query(podman.InspectRunningArgs(name)...); err != nil || running != "true" {
-		// leftover from a stopped container or a killed podman, so rebuild
-		// it with the current image, mounts and working directory instead of
-		// resuming stale state
-		r.silent(podman.RemoveArgs(name)...)
+	} else if running, err := r.query(podman.InspectRunningArgs(name)...); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
+		return 1
+	} else if running != "true" {
+		// Rebuild only the exact stopped container with the current image,
+		// mounts, and working directory instead of resuming stale state.
+		if code := r.silent(podman.RemoveArgs(name)...); code != 0 {
+			return code
+		}
 		start = true
 	}
 
@@ -436,7 +456,7 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		// devShell vars go first so spec/envFile entries win on conflict
 		// (podman applies the last -e for a duplicated key)
 		envs = append(devEnv, envs...)
-		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, !dryRun)
+		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, !r.dryRun)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, prog+":", err)
 			return 1
@@ -451,10 +471,10 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 			return code
 		}
 	}
-	if !dryRun {
+	if !r.dryRun {
 		// the ID exec and stop take, on both the created and the
 		// already-running path
-		fmt.Fprintln(out, name)
+		fmt.Fprintln(r.out, name)
 	}
 	return 0
 }
