@@ -74,17 +74,42 @@ func TestRunArgsGolden(t *testing.T) {
 	}
 }
 
-func TestExecArgsGolden(t *testing.T) {
-	got := ExecArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb")
+func TestEnterArgsGolden(t *testing.T) {
+	got := EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb")
 	want := []string{"exec", "-i", "-t", "-w", "/home/u/proj", "bsb-example-myproj-1de05146",
 		"/nix/store/abc-bsb/bin/bsb", "--inner"}
 	if !slices.Equal(got, want) {
-		t.Errorf("ExecArgs(tty) = %q, want %q", got, want)
+		t.Errorf("EnterArgs(tty) = %q, want %q", got, want)
 	}
-	got = ExecArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self")
+	got = EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self")
 	want = []string{"exec", "-i", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "--inner"}
 	if !slices.Equal(got, want) {
-		t.Errorf("ExecArgs(no tty) = %q, want %q", got, want)
+		t.Errorf("EnterArgs(no tty) = %q, want %q", got, want)
+	}
+}
+
+func TestExecArgsGolden(t *testing.T) {
+	const name = "bsb-example-myproj-1de05146"
+	command := []string{"sh", "-c", "echo hi; exit 3"}
+	cases := []struct {
+		name        string
+		interactive bool
+		tty         bool
+		wantPrefix  []string
+	}{
+		{name: "defaults", wantPrefix: []string{"exec", name}},
+		{name: "interactive", interactive: true, wantPrefix: []string{"exec", "-i", name}},
+		{name: "tty", tty: true, wantPrefix: []string{"exec", "-t", name}},
+		{name: "interactive tty", interactive: true, tty: true, wantPrefix: []string{"exec", "-i", "-t", name}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExecArgs(name, tc.interactive, tc.tty, command)
+			want := append(slices.Clone(tc.wantPrefix), command...)
+			if !slices.Equal(got, want) {
+				t.Errorf("ExecArgs() = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

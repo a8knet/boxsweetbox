@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -74,12 +76,12 @@ func TestTreeStructure(t *testing.T) {
 	}
 	for _, box := range boxes {
 		boxCmd := findSub(t, root, box)
-		if got, want := subNames(boxCmd), []string{"exec", "ls", "start", "stop"}; !slices.Equal(got, want) {
+		if got, want := subNames(boxCmd), []string{"down", "enter", "exec", "ls", "up"}; !slices.Equal(got, want) {
 			t.Errorf("box %s subcommands = %v, want %v", box, got, want)
 		}
 	}
 	all := findSub(t, root, "all")
-	if got, want := subNames(all), []string{"ls", "stop"}; !slices.Equal(got, want) {
+	if got, want := subNames(all), []string{"down", "ls"}; !slices.Equal(got, want) {
 		t.Errorf("all subcommands = %v, want %v", got, want)
 	}
 
@@ -99,22 +101,29 @@ func TestUsageErrors(t *testing.T) {
 		{"unknown box with subcommand", []string{"bogus", "ls"}},
 		{"unknown subcommand", []string{box, "bogus"}},
 		{"box group takes no dirs", []string{box, "/a"}},
-		{"all does not support start", []string{"all", "start"}},
+		{"all does not support up", []string{"all", "up"}},
+		{"all does not support enter", []string{"all", "enter"}},
 		{"all does not support exec", []string{"all", "exec"}},
-		{"all stop takes no dirs", []string{"all", "stop", "/a"}},
+		{"all down takes no dirs", []string{"all", "down", "/a"}},
 		{"all ls takes no dirs", []string{"all", "ls", "/a"}},
 		{"boxes takes no args", []string{"boxes", "extra"}},
 		{"ls takes no dirs", []string{box, "ls", "/a"}},
 		{"unknown flag", []string{box, "ls", "--bogus"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
-		{"devshell not scoped to exec", []string{box, "exec", "someid", "--devshell", "/a"}},
+		{"devshell not scoped to enter", []string{box, "enter", "someid", "--devshell", "/a"}},
 		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},
-		{"exec needs an ID", []string{box, "exec"}},
-		{"exec takes exactly one ID", []string{box, "exec", "a", "b"}},
-		{"stop needs an ID", []string{box, "stop"}},
-		{"stop takes exactly one ID", []string{box, "stop", "a", "b"}},
-		{"exec no longer takes unsafe-bind", []string{box, "exec", "someid", "--unsafe-bind", "/a"}},
-		{"stop no longer takes unsafe-bind", []string{box, "stop", "someid", "--unsafe-bind", "/a"}},
+		{"exec needs an ID and command", []string{box, "exec"}},
+		{"exec needs a command", []string{box, "exec", "someid"}},
+		{"exec missing command after separator", []string{box, "exec", "someid", "--"}},
+		{"exec empty command", []string{box, "exec", "someid", "--", ""}},
+		{"enter needs an ID", []string{box, "enter"}},
+		{"enter takes exactly one ID", []string{box, "enter", "a", "b"}},
+		{"down needs an ID", []string{box, "down"}},
+		{"down takes exactly one ID", []string{box, "down", "a", "b"}},
+		{"enter no longer takes unsafe-bind", []string{box, "enter", "someid", "--unsafe-bind", "/a"}},
+		{"down no longer takes unsafe-bind", []string{box, "down", "someid", "--unsafe-bind", "/a"}},
+		{"old start is removed", []string{box, "start"}},
+		{"old stop is removed", []string{box, "stop"}},
 	}
 	for _, tc := range cases {
 		_, err := execRoot(t, tc.args...)
@@ -159,7 +168,7 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bsb %s: %v", box, err)
 	}
-	for _, sub := range []string{"start", "stop", "exec", "ls"} {
+	for _, sub := range []string{"up", "down", "enter", "exec", "ls"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("box %s help missing %q", box, sub)
 		}
@@ -171,28 +180,52 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bsb %s exec --help: %v", box, err)
 	}
-	if !strings.Contains(out, "bsb "+box+" exec") {
-		t.Errorf("exec help missing its own usage line:\n%s", out)
+	normalized := strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"bsb " + box + " exec", "exec <container-id> -- <command>"} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("exec help missing %q:\n%s", want, out)
+		}
 	}
-	if !strings.Contains(out, "exec <container-id>") {
-		t.Errorf("exec help missing the container-id arg:\n%s", out)
-	}
-	for _, unwanted := range []string{"start [dir...]", "Create (if needed)"} {
-		if strings.Contains(out, unwanted) {
+	for _, unwanted := range []string{"up [dir...]", "Ensure the box container"} {
+		if strings.Contains(normalized, unwanted) {
 			t.Errorf("exec help leaks sibling command text %q:\n%s", unwanted, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
 
-	// start help carries the most flags and the longest Long text
-	out, err = execRoot(t, box, "start", "--help")
+	out, err = execRoot(t, box, "enter", "--help")
 	if err != nil {
-		t.Fatalf("bsb %s start --help: %v", box, err)
+		t.Fatalf("bsb %s enter --help: %v", box, err)
 	}
-	normalized := strings.Join(strings.Fields(out), " ")
+	normalized = strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"enter <container-id>", "default interactive shell (fish)"} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("enter help missing %q:\n%s", want, out)
+		}
+	}
+	assertLineWidth(t, out, 100)
+
+	// up help carries the most flags and the longest Long text
+	out, err = execRoot(t, box, "up", "--help")
+	if err != nil {
+		t.Fatalf("bsb %s up --help: %v", box, err)
+	}
+	normalized = strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{"--devshell", "only its devShell is used by default", "Additional dirs are plain mounts"} {
 		if !strings.Contains(normalized, want) {
-			t.Errorf("start help missing %q:\n%s", want, out)
+			t.Errorf("up help missing %q:\n%s", want, out)
+		}
+	}
+	assertLineWidth(t, out, 100)
+
+	out, err = execRoot(t, "all", "down", "--help")
+	if err != nil {
+		t.Fatalf("bsb all down --help: %v", err)
+	}
+	normalized = strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"--yes", "non-interactive use requires --yes", "Dry-run never prompts"} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("all down help missing %q:\n%s", want, out)
 		}
 	}
 	assertLineWidth(t, out, 100)
@@ -203,9 +236,9 @@ func TestHelpBodyTextUsesTerminalForeground(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR_FORCE", "1")
 
-	out, err := execRoot(t, testBox(t), "start", "--help")
+	out, err := execRoot(t, testBox(t), "up", "--help")
 	if err != nil {
-		t.Fatalf("start help: %v", err)
+		t.Fatalf("up help: %v", err)
 	}
 	for _, unwanted := range []string{"\x1b[37m", "\x1b[97m"} {
 		if strings.Contains(out, unwanted) {
@@ -263,23 +296,23 @@ func TestCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("__complete box: %v", err)
 	}
-	for _, sub := range []string{"start", "stop", "exec", "ls"} {
+	for _, sub := range []string{"up", "down", "enter", "exec", "ls"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("box %s completion missing %q", box, sub)
 		}
 	}
 
-	// all completes only stop and ls
+	// all completes only down and ls
 	out, err = execRoot(t, "__complete", "all", "")
 	if err != nil {
 		t.Fatalf("__complete all: %v", err)
 	}
-	for _, sub := range []string{"stop", "ls"} {
+	for _, sub := range []string{"down", "ls"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("all completion missing %q", sub)
 		}
 	}
-	for _, unwanted := range []string{"start", "exec"} {
+	for _, unwanted := range []string{"up", "enter", "exec"} {
 		if strings.Contains(out, unwanted) {
 			t.Errorf("all completion unexpectedly offers %q", unwanted)
 		}
@@ -300,18 +333,17 @@ func TestFlagScoping(t *testing.T) {
 		t.Errorf("box group missing flag --show-spec")
 	}
 
-	startCmd := findSub(t, boxCmd, "start")
+	upCmd := findSub(t, boxCmd, "up")
 	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
-		if startCmd.Flags().Lookup(flag) == nil {
-			t.Errorf("start missing flag --%s", flag)
+		if upCmd.Flags().Lookup(flag) == nil {
+			t.Errorf("up missing flag --%s", flag)
 		}
 	}
 
-	// exec and stop take a container ID only: no local flags at all,
-	// and both complete container IDs
-	for _, sub := range []string{"exec", "stop"} {
+	// Container commands complete IDs and have no lifecycle flags.
+	for _, sub := range []string{"down", "enter", "exec"} {
 		subCmd := findSub(t, boxCmd, sub)
-		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
+		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "yes"} {
 			if subCmd.Flags().Lookup(flag) != nil {
 				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
 			}
@@ -321,11 +353,114 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 
+	execCmd := findSub(t, boxCmd, "exec")
+	for _, flag := range []string{"interactive", "tty"} {
+		if execCmd.Flags().Lookup(flag) == nil {
+			t.Errorf("exec missing flag --%s", flag)
+		}
+	}
+
 	lsCmd := findSub(t, boxCmd, "ls")
 	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
 		if lsCmd.Flags().Lookup(flag) != nil {
 			t.Errorf("ls unexpectedly has flag --%s", flag)
 		}
+	}
+
+	allDownCmd := findSub(t, findSub(t, root, "all"), "down")
+	if allDownCmd.Flags().Lookup("yes") == nil {
+		t.Error("all down missing flag --yes")
+	}
+}
+
+func TestExecCommandArgsPassThrough(t *testing.T) {
+	cases := []struct {
+		name        string
+		args        []string
+		wantCommand []string
+	}{
+		{name: "separator", args: []string{"someid", "--", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
+		{name: "no separator", args: []string{"someid", "sh", "-c", "echo hi; exit 3"}, wantCommand: []string{"sh", "-c", "echo hi; exit 3"}},
+		{name: "bsb flags belong to command", args: []string{"someid", "echo", "--dry-run", "--help"}, wantCommand: []string{"echo", "--dry-run", "--help"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRootCmd()
+			cmd := findSub(t, findSub(t, root, testBox(t)), "exec")
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			args := cmd.Flags().Args()
+			id, command, err := splitExecArgs(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id != "someid" {
+				t.Errorf("exec ID = %q, want someid", id)
+			}
+			if !slices.Equal(command, tc.wantCommand) {
+				t.Errorf("exec command = %q, want %q", command, tc.wantCommand)
+			}
+			if err := cmd.Args(cmd, args); err != nil {
+				t.Errorf("exec args validation: %v", err)
+			}
+			if got := root.PersistentFlags().Lookup("dry-run").Value.String(); got != "" {
+				t.Errorf("command flag changed bsb dry-run mode to %q", got)
+			}
+		})
+	}
+}
+
+func TestExecCommandTraversal(t *testing.T) {
+	box := testBox(t)
+	name := "bsb-" + box + "-proj-1de05146"
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$BSB_TEST_LOG"
+if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_NAME"
+elif [ "$1" = container ] && [ "$2" = inspect ]; then
+  printf 'true\n'
+elif [ "$1" = exec ]; then
+  exit "${FAKE_EXEC_CODE:-0}"
+else
+  exit 99
+fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BSB_TEST_LOG", log)
+	t.Setenv("FAKE_NAME", name)
+
+	cases := []struct {
+		name     string
+		code     string
+		wantCode int
+	}{
+		{name: "success", code: "0", wantCode: 0},
+		{name: "command failure", code: "7", wantCode: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FAKE_EXEC_CODE", tc.code)
+			if err := os.WriteFile(log, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := execRoot(t, box, "exec", "1de05146", "--", "sh", "-c", "true")
+			if got := exitCode(err); got != tc.wantCode {
+				t.Errorf("exec exit code = %d, want %d (err %v)", got, tc.wantCode, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), "exec "+name+" sh -c true") {
+				t.Errorf("podman calls =\n%s", data)
+			}
+		})
 	}
 }
 

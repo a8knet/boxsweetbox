@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,15 +55,185 @@ func TestMatchContainerID(t *testing.T) {
 	}
 }
 
-func TestAlreadyRunningStopHint(t *testing.T) {
+func TestAlreadyRunningDownHint(t *testing.T) {
 	const name = "bsb-vibe-proj-a1b2c3d4"
-	want := "bsb vibe stop " + name
-	if got := alreadyRunningStopHint(prog, "vibe", name); got != want {
-		t.Errorf("alreadyRunningStopHint() = %q, want %q", got, want)
+	want := "bsb vibe down " + name
+	if got := alreadyRunningDownHint(prog, "vibe", name); got != want {
+		t.Errorf("alreadyRunningDownHint() = %q, want %q", got, want)
 	}
 }
 
-func TestRunStartContainerState(t *testing.T) {
+func TestPromptDownAll(t *testing.T) {
+	cases := []struct {
+		name        string
+		input       string
+		interactive bool
+		want        bool
+		wantErr     bool
+	}{
+		{name: "yes", input: "y\n", interactive: true, want: true},
+		{name: "yes word", input: "YES\n", interactive: true, want: true},
+		{name: "no", input: "n\n", interactive: true, want: false},
+		{name: "default no", input: "\n", interactive: true, want: false},
+		{name: "eof declines", input: "", interactive: true, want: false},
+		{name: "not interactive", input: "", interactive: false, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			got, err := promptDownAll(strings.NewReader(tc.input), &out, 2, tc.interactive)
+			if tc.wantErr {
+				if !errors.Is(err, errDownAllConfirmation) {
+					t.Fatalf("promptDownAll() error = %v, want errDownAllConfirmation", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("promptDownAll() = %v, want %v", got, tc.want)
+			}
+			if tc.interactive && !strings.Contains(out.String(), "permanently remove 2 bsb containers? [y/N]") {
+				t.Errorf("prompt = %q", out.String())
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	approved, err := promptDownAll(strings.NewReader(""), &out, 0, false)
+	if err != nil || !approved {
+		t.Errorf("zero targets = %v, %v, want true, nil", approved, err)
+	}
+}
+
+func TestRunDownAllWithRunner(t *testing.T) {
+	const names = "bsb-vibe-a-1\nbsb-vibe-b-2"
+	cases := []struct {
+		name          string
+		raw           string
+		dryRun        dryRunMode
+		yes           bool
+		confirmResult bool
+		confirmErr    error
+		runCode       int
+		wantCode      int
+		wantConfirm   int
+		wantRemovals  int
+	}{
+		{name: "no targets"},
+		{name: "confirmation required", raw: names, confirmErr: errDownAllConfirmation, wantCode: 2, wantConfirm: 1},
+		{name: "declined", raw: names, wantConfirm: 1},
+		{name: "approved", raw: names, confirmResult: true, wantConfirm: 1, wantRemovals: 2},
+		{name: "yes bypasses prompt", raw: names, yes: true, wantRemovals: 2},
+		{name: "dry run bypasses prompt", raw: names, dryRun: dryRunRO},
+		{name: "removal failure stops", raw: names, confirmResult: true, runCode: 7, wantCode: 7, wantConfirm: 1, wantRemovals: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			confirmCalls := 0
+			var removals [][]string
+			r := &runner{
+				dryRun: tc.dryRun,
+				out:    &out,
+				queryFn: func(args ...string) (string, error) {
+					return tc.raw, nil
+				},
+				confirmDownAllFn: func(count int) (bool, error) {
+					confirmCalls++
+					if count != 2 {
+						t.Errorf("confirmation count = %d, want 2", count)
+					}
+					return tc.confirmResult, tc.confirmErr
+				},
+				runExitFn: func(args ...string) int {
+					removals = append(removals, slices.Clone(args))
+					return tc.runCode
+				},
+			}
+			if code := runDownAllWithRunner(r, prog, tc.yes); code != tc.wantCode {
+				t.Errorf("runDownAll() code = %d, want %d", code, tc.wantCode)
+			}
+			if confirmCalls != tc.wantConfirm {
+				t.Errorf("confirmation calls = %d, want %d", confirmCalls, tc.wantConfirm)
+			}
+			if len(removals) != tc.wantRemovals {
+				t.Fatalf("removals = %v, want %d", removals, tc.wantRemovals)
+			}
+			if len(removals) > 0 && !slices.Equal(removals[0], []string{"rm", "-f", "bsb-vibe-a-1"}) {
+				t.Errorf("first removal = %q", removals[0])
+			}
+			if tc.dryRun.enabled() && !strings.Contains(out.String(), "podman rm -f") {
+				t.Errorf("dry-run output = %q", out.String())
+			}
+		})
+	}
+}
+
+func TestRunExecWithRunner(t *testing.T) {
+	const name = "bsb-vibe-proj-1de05146"
+	command := []string{"sh", "-c", "echo hi; exit 3"}
+	defaultArgs := []string{"exec", name, "sh", "-c", "echo hi; exit 3"}
+	cases := []struct {
+		name        string
+		running     string
+		inspectErr  error
+		interactive bool
+		tty         bool
+		dryRun      dryRunMode
+		runCode     int
+		wantCode    int
+		wantArgs    []string
+		wantOut     bool
+	}{
+		{name: "running command", running: "true", wantArgs: defaultArgs},
+		{name: "interactive tty", running: "true", interactive: true, tty: true, wantArgs: []string{"exec", "-i", "-t", name, "sh", "-c", "echo hi; exit 3"}},
+		{name: "command exit code", running: "true", runCode: 7, wantCode: 7, wantArgs: defaultArgs},
+		{name: "not running", running: "false", wantCode: 1},
+		{name: "inspect failure", inspectErr: errors.New("storage failure"), wantCode: 1},
+		{name: "dry run", running: "true", dryRun: dryRunLive, wantOut: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			var gotArgs []string
+			r := &runner{
+				dryRun: tc.dryRun,
+				out:    &out,
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
+						return name, nil
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						return tc.running, tc.inspectErr
+					}
+					t.Fatalf("unexpected query: %v", args)
+					return "", nil
+				},
+				runExitFn: func(args ...string) int {
+					gotArgs = slices.Clone(args)
+					return tc.runCode
+				},
+			}
+			if code := runExecWithRunner(r, prog, "vibe", "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
+				t.Errorf("runExec() code = %d, want %d", code, tc.wantCode)
+			}
+			if tc.wantArgs != nil {
+				if !slices.Equal(gotArgs, tc.wantArgs) {
+					t.Errorf("exec args = %q, want %q", gotArgs, tc.wantArgs)
+				}
+			} else if gotArgs != nil {
+				t.Errorf("unexpected exec call: %q", gotArgs)
+			}
+			if tc.wantOut && (!strings.Contains(out.String(), name) || !strings.Contains(out.String(), "echo hi; exit 3")) {
+				t.Errorf("dry-run output = %q", out.String())
+			}
+		})
+	}
+}
+
+func TestRunUpContainerState(t *testing.T) {
 	project := t.TempDir()
 	name, _, _, err := naming.Resolve("vibe", []string{project}, nil)
 	if err != nil {
@@ -132,9 +303,9 @@ func TestRunStartContainerState(t *testing.T) {
 				},
 			}
 
-			code := runStartWithRunner(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil)
+			code := runUpWithRunner(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil)
 			if code != tc.wantCode {
-				t.Errorf("runStart() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
+				t.Errorf("runUp() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
 			}
 			for _, want := range tc.want {
 				if !strings.Contains(out.String(), want) {
@@ -423,7 +594,7 @@ func TestMergeDevEnv(t *testing.T) {
 	}
 }
 
-func TestRunStartReadOnlySkipsNix(t *testing.T) {
+func TestRunUpReadOnlySkipsNix(t *testing.T) {
 	project := t.TempDir()
 	if err := os.WriteFile(filepath.Join(project, "flake.nix"), []byte("{ }\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -459,9 +630,9 @@ func TestRunStartReadOnlySkipsNix(t *testing.T) {
 		NixpkgsPath: "/nix/store/test-source",
 		EnvPass:     []string{"PATH", "BSB_APP"},
 	}
-	code := runStartWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil)
+	code := runUpWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil)
 	if code != 0 {
-		t.Fatalf("runStart() code = %d, want 0; output:\n%s", code, out.String())
+		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
 	}
 	for _, want := range []string{
 		"# skipped: read-only mode",

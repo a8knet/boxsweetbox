@@ -13,7 +13,7 @@ import (
 // Label is the podman label key carrying the JSON payload.
 const Label = "bsb.meta"
 
-// Version is the meta schema version written at start and required by
+// Version is the meta schema version written at up and required by
 // Decode; bump it when the payload shape changes incompatibly.
 const Version = 1
 

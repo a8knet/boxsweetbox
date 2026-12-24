@@ -17,9 +17,9 @@ import (
 // errUsage marks command-line usage errors; they exit with code 2.
 var errUsage = errors.New("usage error")
 
-// unsafeBindUsage is the --unsafe-bind flag help (start only since the
+// unsafeBindUsage is the --unsafe-bind flag help (up only since the
 // container-ID workflow). Kept to one line: fang does not wrap flag
-// descriptions, the blocklist details live in the start Long text.
+// descriptions, the blocklist details live in the up Long text.
 const unsafeBindUsage = "bind a host directory read-write, bypassing the blocklist"
 
 // usageError marks err as a usage error while keeping its message unchanged.
@@ -87,9 +87,9 @@ func newRootCmd() *cobra.Command {
 		Use:   prog,
 		Short: "Podman sandbox launcher",
 		Long: prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
-			"start creates and starts a box container for the given project dirs without attaching, " +
-			"exec attaches to the running container, stop removes it, ls lists started boxes; " +
-			"boxes lists the configured boxes.",
+			"up creates or reuses a box container for the given project dirs, enter opens an interactive shell, " +
+			"exec runs a command, down removes a container, ls lists started boxes; " +
+			"select dry-run modes with --dry-run=MODE; boxes lists the configured boxes.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          rootArgs,
@@ -100,9 +100,9 @@ func newRootCmd() *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	root.PersistentFlags().Var(&dryRun, "dry-run", "preview: ro (default, read-only) or live (Nix writes); use =MODE")
+	root.PersistentFlags().Var(&dryRun, "dry-run", "ro=read-only (default), live=Nix writes")
 	root.PersistentFlags().Lookup("dry-run").NoOptDefVal = "ro"
-	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "print each podman command and exit code (ignored with --dry-run)")
+	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "log commands and exit codes; dry-run wins")
 	root.Flags().BoolVar(&innerMode, "inner", false, "in-container entry point (internal)")
 	_ = root.Flags().MarkHidden("inner")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
@@ -130,7 +130,7 @@ func rootArgs(cmd *cobra.Command, args []string) error {
 }
 
 // newBoxCmd builds the group of one embedded box: the group itself (help, or
-// --show-spec) plus the start/stop/exec/ls subcommands. The group is runnable
+// --show-spec) plus the up/down/enter/exec/ls subcommands. The group is runnable
 // so its args validator rejects stray arguments; a non-runnable group would
 // silently print help and exit 0 on "bsb <box> <dir>".
 func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
@@ -152,27 +152,29 @@ func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	cmd.Flags().BoolVar(&showSpec, "show-spec", false, "print the embedded spec JSON of the box and exit")
+	cmd.Flags().BoolVar(&showSpec, "show-spec", false, "print the box spec JSON and exit")
 	cmd.AddCommand(
-		newStartCmd(box, dryRun, verbose),
-		newStopCmd(box, dryRun, verbose),
+		newUpCmd(box, dryRun, verbose),
+		newDownCmd(box, dryRun, verbose),
+		newEnterCmd(box, dryRun, verbose),
 		newExecCmd(box, dryRun, verbose),
 		newLsCmd(box, dryRun, verbose),
 	)
 	return cmd
 }
 
-func newStartCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
 
 	cmd := &cobra.Command{
-		Use:   "start [dir...]",
-		Short: "Create (if needed) and start the box container, without attaching",
-		Long: "Create (if needed) and start the box container for the given project dirs, without attaching. " +
+		Use:   "up [dir...]",
+		Short: "Ensure the box container is running",
+		Long: "Create and start the box container for the given project dirs, reuse it when already running, " +
+			"or recreate it when stopped, without attaching. " +
 			"The first dir is the project and workdir; only its devShell is used by default. " +
 			"Additional dirs are plain mounts unless selected with --devshell. " +
 			"The container name is derived from the dirs, so the same dir set always lands in the same container. " +
-			"Prints the container ID on success; pass it to exec and stop. " +
+			"Prints the container ID on success; pass it to enter, exec, or down. " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
 			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
@@ -182,7 +184,7 @@ func newStartCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return exitCodeErr(runStart(
+			return exitCodeErr(runUp(
 				prog, box, s, args, roBinds, unsafeBinds, packages, devShells,
 				*dryRun, *verbose, cmd.OutOrStdout(),
 			))
@@ -195,18 +197,19 @@ func newStartCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newStopCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newDownCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:               "stop <container-id>",
-		Short:             "Remove the container with the given ID",
-		Long:              "Remove the container with the given ID, as printed by start and listed by ls.",
+		Use:   "down <container-id>",
+		Short: "Force-remove the container",
+		Long: "Force-remove the container with the given ID, as printed by up and listed by ls. " +
+			"This permanently deletes its writable layer and metadata.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeContainerIDs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runStop(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runDown(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
 }
@@ -230,7 +233,7 @@ func parseContainerCompletions(out, toComplete string) []string {
 	return comps
 }
 
-// completeContainerIDs completes the box's container IDs for exec and stop:
+// completeContainerIDs completes the box's container IDs for down, enter, and exec:
 // one podman call per invocation, silent empty result on failure (completion
 // must never error loudly).
 func completeContainerIDs(box string) cobra.CompletionFunc {
@@ -243,21 +246,86 @@ func completeContainerIDs(box string) cobra.CompletionFunc {
 	}
 }
 
-func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+// completeFirstContainerID completes only the container ID argument of exec;
+// command names and their arguments must not receive container completions.
+func completeFirstContainerID(box string) cobra.CompletionFunc {
+	complete := completeContainerIDs(box)
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveDefault
+		}
+		return complete(cmd, args, toComplete)
+	}
+}
+
+func newEnterCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return &cobra.Command{
-		Use:   "exec <container-id>",
-		Short: "Attach to the running container",
-		Long: "Attach to the running container with the given ID, as printed by start and listed by ls; " +
-			"fails if it is not running. The working dir comes from the container's meta label.",
+		Use:   "enter <container-id>",
+		Short: "Open an interactive shell",
+		Long: "Open the default interactive shell (fish) in the running container with the given ID, " +
+			"as printed by up and listed by ls; fails if it is not running. " +
+			"The working dir comes from the container's meta label.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeContainerIDs(box),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runExec(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runEnter(prog, box, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
 		},
 	}
+}
+
+func splitExecArgs(args []string) (string, []string, error) {
+	if len(args) < 2 {
+		return "", nil, errors.New("exec requires a container ID and a command")
+	}
+	command := args[1:]
+	if command[0] == "--" {
+		command = command[1:]
+	}
+	if len(command) == 0 {
+		return "", nil, errors.New("exec requires a command after --")
+	}
+	if command[0] == "" {
+		return "", nil, errors.New("exec command must not be empty")
+	}
+	return args[0], command, nil
+}
+
+func validateExecArgs(_ *cobra.Command, args []string) error {
+	_, _, err := splitExecArgs(args)
+	return err
+}
+
+func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
+	var interactive, tty bool
+	cmd := &cobra.Command{
+		Use:   "exec <container-id> -- <command> [args...]",
+		Short: "Run a command in the container",
+		Long: "Run a command with its arguments in the running container with the given ID, " +
+			"as printed by up and listed by ls; fails if it is not running. " +
+			"The container's configured workdir applies. Bsb flags must precede the container ID; " +
+			"later arguments belong to the command. Use -- to separate the command explicitly.",
+		Args:              usageArgs(validateExecArgs),
+		ValidArgsFunction: completeFirstContainerID(box),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, command, err := splitExecArgs(args)
+			if err != nil {
+				return usageError{err}
+			}
+			if _, err := loadSpec(box); err != nil {
+				return err
+			}
+			return exitCodeErr(runExec(prog, box, id, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
+		},
+	}
+	// Stop parsing bsb flags at the container ID so command flags such as
+	// --dry-run and --help always reach the command, with or without a separator.
+	cmd.Flags().SetInterspersed(false)
+	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "keep stdin open for the command")
+	cmd.Flags().BoolVarP(&tty, "tty", "t", false, "allocate a pseudo-TTY for the command")
+	return cmd
 }
 
 func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
@@ -276,7 +344,7 @@ func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	}
 }
 
-// newAllCmd builds the "all" pseudo-box: stop and ls act on every bsb
+// newAllCmd builds the "all" pseudo-box: down and ls act on every bsb
 // container regardless of box and take no project dirs. Like the box groups
 // it is runnable so stray arguments are rejected instead of silently
 // printing help.
@@ -289,19 +357,24 @@ func newAllCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	cmd.AddCommand(newAllStopCmd(dryRun, verbose), newAllLsCmd(dryRun, verbose))
+	cmd.AddCommand(newAllDownCmd(dryRun, verbose), newAllLsCmd(dryRun, verbose))
 	return cmd
 }
 
-func newAllStopCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	return &cobra.Command{
-		Use:   "stop",
-		Short: "Remove every bsb container",
-		Args:  usageArgs(cobra.NoArgs),
+func newAllDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "down",
+		Short: "Force-remove every bsb container",
+		Long: "Force-remove every bsb container after confirmation. " +
+			"Interactive use prompts; non-interactive use requires --yes. Dry-run never prompts.",
+		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return exitCodeErr(runStopAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runDownAll(prog, *dryRun, *verbose, yes, cmd.OutOrStdout()))
 		},
 	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "skip confirmation; required for non-interactive use")
+	return cmd
 }
 
 func newAllLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {

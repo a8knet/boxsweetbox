@@ -17,7 +17,7 @@ import (
 const AppLabel = "app=bsb"
 
 // Labels returns the labels every bsb container carries: the app label plus
-// the box name, flat so podman label filters (all stop/ls and box listing)
+// the box name, flat so podman label filters (all down/ls and box listing)
 // can match them, plus the JSON meta payload under bsb.meta, which filters
 // cannot see inside.
 func Labels(box, metaJSON string) []string {
@@ -93,15 +93,31 @@ func RunArgs(s spec.Spec, box, name, project string, envs, mounts []string, uid,
 	return append(args, "-w", project, s.Image, s.Sleep, "infinity")
 }
 
-// ExecArgs attaches to the running sandbox. The binary re-executes itself
-// with --inner inside the container through the /nix bind. A tty is only
-// added when stdout is one, so non-interactive runs stay pipeable.
-func ExecArgs(name, project string, tty bool, self string) []string {
+// EnterArgs opens the default shell in the running sandbox. The binary
+// re-executes itself with --inner inside the container through the /nix bind.
+// A tty is only added when stdout is one, so non-interactive runs stay pipeable.
+func EnterArgs(name, project string, tty bool, self string) []string {
 	args := []string{"exec", "-i"}
 	if tty {
 		args = append(args, "-t")
 	}
 	return append(args, "-w", project, name, self, "--inner")
+}
+
+// ExecArgs runs an arbitrary command in the running container. Input and TTY
+// allocation are opt-in, matching podman exec defaults. Podman stops parsing
+// its own flags at the container argument, so everything after name is command
+// argv. Do not insert a separator here: podman would execute it.
+func ExecArgs(name string, interactive, tty bool, command []string) []string {
+	args := []string{"exec"}
+	if interactive {
+		args = append(args, "-i")
+	}
+	if tty {
+		args = append(args, "-t")
+	}
+	args = append(args, name)
+	return append(args, command...)
 }
 
 // Mounts builds the -v arguments: read-only binds, read-write binds, optional

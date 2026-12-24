@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -25,12 +26,14 @@ import (
 // both are set. RO dry-run also skips Nix realization; live dry-run resolves
 // packages and devShells so its printed PATH and environment are real.
 type runner struct {
-	dryRun        dryRunMode
-	verbose       bool
-	out           io.Writer
-	queryFn       func(args ...string) (string, error)
-	nixResolveFn  func(ref string) ([]string, error)
-	nixPrintEnvFn func(dir, nixpkgsPath string) (data, errOut []byte, err error)
+	dryRun           dryRunMode
+	verbose          bool
+	out              io.Writer
+	queryFn          func(args ...string) (string, error)
+	runExitFn        func(args ...string) int
+	confirmDownAllFn func(count int) (bool, error)
+	nixResolveFn     func(ref string) ([]string, error)
+	nixPrintEnvFn    func(dir, nixpkgsPath string) (data, errOut []byte, err error)
 }
 
 func (r *runner) show(args []string) {
@@ -79,7 +82,11 @@ func (r *runner) run(args ...string) int {
 	if r.dryRun.enabled() {
 		return 0
 	}
-	code := podman.RunExit(args...)
+	runExit := r.runExitFn
+	if runExit == nil {
+		runExit = podman.RunExit
+	}
+	code := runExit(args...)
 	r.report(code)
 	return code
 }
@@ -129,6 +136,11 @@ func printBlock(w io.Writer, args []string) {
 
 func stdoutIsTTY() bool {
 	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+func stdinIsTTY() bool {
+	fi, err := os.Stdin.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
@@ -197,8 +209,27 @@ func (r *runner) resolveContainerID(prog, box, id string) (string, int) {
 	return name, 0
 }
 
-// runStop removes the container resolved from the ID.
-func runStop(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// resolveRunningContainer resolves id and verifies that the container is
+// running, sharing the behavior needed by enter and exec.
+func (r *runner) resolveRunningContainer(prog, box, id string) (string, int) {
+	name, code := r.resolveContainerID(prog, box, id)
+	if code != 0 {
+		return "", code
+	}
+	running, err := r.query(podman.InspectRunningArgs(name)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
+		return "", 1
+	}
+	if running != "true" {
+		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, name)
+		return "", 1
+	}
+	return name, 0
+}
+
+// runDown removes the container resolved from the ID.
+func runDown(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	name, code := r.resolveContainerID(prog, box, id)
 	if code != 0 {
@@ -207,15 +238,74 @@ func runStop(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Write
 	return r.run(podman.RemoveArgs(name)...)
 }
 
-// runStopAll removes every bsb-managed container (label app=bsb).
-func runStopAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+var errDownAllConfirmation = errors.New("all down requires --yes when not interactive")
+
+// promptDownAll asks for confirmation when interactive is true. Any answer
+// other than y or yes declines, including an empty line or EOF.
+func promptDownAll(in io.Reader, out io.Writer, count int, interactive bool) (bool, error) {
+	if count <= 0 {
+		return true, nil
+	}
+	if !interactive {
+		return false, errDownAllConfirmation
+	}
+	noun := "containers"
+	if count == 1 {
+		noun = "container"
+	}
+	fmt.Fprintf(out, "%s: permanently remove %d bsb %s? [y/N] ", prog, count, noun)
+	answer, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (r *runner) confirmDownAll(count int) (bool, error) {
+	if r.confirmDownAllFn != nil {
+		return r.confirmDownAllFn(count)
+	}
+	return promptDownAll(os.Stdin, os.Stderr, count, stdinIsTTY() && stderrIsTTY())
+}
+
+// runDownAll removes every bsb-managed container (label app=bsb) after the
+// required confirmation. Dry-run prints the plan without prompting.
+func runDownAll(prog string, dryRun dryRunMode, verbose, yes bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	names, err := r.query(podman.ListArgs(podman.AppLabel, "{{.Names}}")...)
+	return runDownAllWithRunner(r, prog, yes)
+}
+
+func runDownAllWithRunner(r *runner, prog string, yes bool) int {
+	raw, err := r.query(podman.ListArgs(podman.AppLabel, "{{.Names}}")...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 1
 	}
-	for _, name := range strings.Fields(names) {
+	names := strings.Fields(raw)
+	if len(names) == 0 {
+		return 0
+	}
+	if !r.dryRun.enabled() && !yes {
+		approved, err := r.confirmDownAll(len(names))
+		if errors.Is(err, errDownAllConfirmation) {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			return 2
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: confirmation failed: %v\n", prog, err)
+			return 1
+		}
+		if !approved {
+			fmt.Fprintln(os.Stderr, prog+": aborted")
+			return 0
+		}
+	}
+	for _, name := range names {
 		if code := r.run(podman.RemoveArgs(name)...); code != 0 {
 			return code
 		}
@@ -315,22 +405,13 @@ func runLsAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	return 0
 }
 
-// runExec attaches to the running container resolved from the ID; the
-// working dir comes from the container's bsb.meta label, written at start.
-func runExec(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runEnter opens the default shell in the running container resolved from the
+// ID; the working dir comes from the container's bsb.meta label, written at up.
+func runEnter(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	name, code := r.resolveContainerID(prog, box, id)
+	name, code := r.resolveRunningContainer(prog, box, id)
 	if code != 0 {
 		return code
-	}
-	running, err := r.query(podman.InspectRunningArgs(name)...)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
-		return 1
-	}
-	if running != "true" {
-		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, name)
-		return 1
 	}
 	raw, err := r.query(podman.InspectMetaArgs(name)...)
 	if err != nil {
@@ -339,7 +420,7 @@ func runExec(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Write
 	}
 	m, err := meta.Decode(raw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s %s start <dirs>\n", prog, name, err, prog, box)
+		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s %s up <dirs>\n", prog, name, err, prog, box)
 		return 1
 	}
 	self, err := os.Executable()
@@ -347,19 +428,34 @@ func runExec(prog, box, id string, dryRun dryRunMode, verbose bool, out io.Write
 		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
 	}
-	return r.run(podman.ExecArgs(name, m.Project, stdoutIsTTY(), self)...)
+	return r.run(podman.EnterArgs(name, m.Project, stdoutIsTTY(), self)...)
 }
 
-func alreadyRunningStopHint(prog, box, name string) string {
-	return fmt.Sprintf("%s %s stop %s", prog, box, name)
-}
-
-func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// runExec runs an arbitrary command in the running container resolved from
+// the ID. Command arguments stay distinct and never pass through a shell.
+func runExec(prog, box, id string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runStartWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
+	return runExecWithRunner(r, prog, box, id, command, interactive, tty)
 }
 
-func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string) int {
+func runExecWithRunner(r *runner, prog, box, id string, command []string, interactive, tty bool) int {
+	name, code := r.resolveRunningContainer(prog, box, id)
+	if code != 0 {
+		return code
+	}
+	return r.run(podman.ExecArgs(name, interactive, tty, command)...)
+}
+
+func alreadyRunningDownHint(prog, box, name string) string {
+	return fmt.Sprintf("%s %s down %s", prog, box, name)
+}
+
+func runUp(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+	return runUpWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
+}
+
+func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string) int {
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
@@ -463,8 +559,8 @@ func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds,
 		devApplied
 	if !start && hasCreateOnlyExtras {
 		fmt.Fprintf(os.Stderr, "%s: warning: --ro-bind/--unsafe-bind/--package/--devshell and the devShell env only apply when the container is created; "+
-			"%s is already running, stop it first with: %s\n",
-			prog, name, alreadyRunningStopHint(prog, box, name))
+			"%s is already running, remove it first with: %s\n",
+			prog, name, alreadyRunningDownHint(prog, box, name))
 	}
 
 	if start {
@@ -492,7 +588,7 @@ func runStartWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds,
 		}
 	}
 	if !r.dryRun.enabled() {
-		// the ID exec and stop take, on both the created and the
+		// the ID enter, exec, and down take, on both the created and the
 		// already-running path
 		fmt.Fprintln(r.out, name)
 	}
@@ -549,7 +645,7 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 }
 
 // selectDevShellDirs returns the primary dir followed by explicitly selected
-// secondary dirs in flag order. Selected dirs must be start dirs; duplicates,
+// secondary dirs in flag order. Selected dirs must be up dirs; duplicates,
 // including the primary, are ignored.
 func selectDevShellDirs(project string, projects, selected []string) ([]string, error) {
 	mounted := make(map[string]bool, len(projects))
@@ -564,7 +660,7 @@ func selectDevShellDirs(project string, projects, selected []string) ([]string, 
 			return nil, fmt.Errorf("%w: cannot resolve --devshell dir %q", naming.ErrUsage, dir)
 		}
 		if !mounted[real] {
-			return nil, fmt.Errorf("%w: --devshell dir %q is not one of the start dirs", naming.ErrUsage, dir)
+			return nil, fmt.Errorf("%w: --devshell dir %q is not one of the up dirs", naming.ErrUsage, dir)
 		}
 		if seen[real] {
 			continue
