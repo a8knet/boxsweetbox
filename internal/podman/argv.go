@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"bsb/internal/entrypoint"
 	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/spec"
@@ -94,14 +95,16 @@ func RunArgs(s spec.Spec, box, name, project string, envs, mounts []string, uid,
 }
 
 // EnterArgs opens the default shell in the running sandbox. The binary
-// re-executes itself with --inner inside the container through the /nix bind.
+// re-executes itself with the entrypoint subcommand inside the container
+// through the /nix bind and receives the cooperative launcher marker.
 // A tty is only added when stdout is one, so non-interactive runs stay pipeable.
 func EnterArgs(name, project string, tty bool, self string) []string {
 	args := []string{"exec", "-i"}
 	if tty {
 		args = append(args, "-t")
 	}
-	return append(args, "-w", project, name, self, "--inner")
+	args = append(args, "-e", entrypoint.EnvName+"="+entrypoint.EnvValue)
+	return append(args, "-w", project, name, self, entrypoint.Command)
 }
 
 // ExecArgs runs an arbitrary command in the running container. Input and TTY

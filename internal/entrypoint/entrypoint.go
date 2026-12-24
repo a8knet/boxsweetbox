@@ -1,8 +1,9 @@
-// Package inner implements the in-container entry point (--inner): the
-// binary re-executes itself inside the sandbox through the /nix bind.
-package inner
+// Package entrypoint implements the hidden in-container entrypoint subcommand:
+// the binary re-executes itself inside the sandbox through the /nix bind.
+package entrypoint
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,10 +11,36 @@ import (
 	"syscall"
 )
 
+const (
+	// Command is the hidden root subcommand used for in-container shell setup.
+	Command = "entrypoint"
+	// EnvName and EnvValue form a cooperative accident guard injected by the
+	// launcher. They are not authentication and not a security boundary.
+	EnvName  = "BSB_ENTRYPOINT"
+	EnvValue = "1"
+)
+
+var errMissingMarker = errors.New("entrypoint must be launched by bsb enter")
+
+// authorize checks the launcher marker and removes it before the interactive
+// shell inherits the environment.
+func authorize() error {
+	if os.Getenv(EnvName) != EnvValue {
+		return errMissingMarker
+	}
+	if err := os.Unsetenv(EnvName); err != nil {
+		return fmt.Errorf("unset %s: %w", EnvName, err)
+	}
+	return nil
+}
+
 // Run prepares the container environment and replaces the process with the
 // interactive shell. The sandbox tools are already on PATH: the launcher
 // bakes sandboxPath into the container PATH at run time.
 func Run() error {
+	if err := authorize(); err != nil {
+		return err
+	}
 	syscall.Umask(0o077)
 	path, argv, env, err := prepare()
 	if err != nil {

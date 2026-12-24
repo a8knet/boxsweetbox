@@ -70,7 +70,7 @@ func TestTreeStructure(t *testing.T) {
 		t.Fatal("no embedded boxes")
 	}
 
-	want := append(slices.Clone(boxes), "all", "boxes")
+	want := append(slices.Clone(boxes), "all", "boxes", "entrypoint")
 	slices.Sort(want)
 	if got := subNames(root); !slices.Equal(got, want) {
 		t.Errorf("root subcommands = %v, want %v", got, want)
@@ -86,9 +86,45 @@ func TestTreeStructure(t *testing.T) {
 		t.Errorf("all subcommands = %v, want %v", got, want)
 	}
 
-	// the in-container entry point stays a hidden root flag
-	if f := root.Flags().Lookup("inner"); f == nil || !f.Hidden {
-		t.Errorf("inner flag = %v, want a hidden root flag", f)
+	// The in-container entrypoint is a hidden subcommand, not a root flag.
+	if cmd := findSub(t, root, "entrypoint"); !cmd.Hidden {
+		t.Error("entrypoint command is not hidden")
+	}
+	if f := root.Flags().Lookup("inner"); f != nil {
+		t.Errorf("old inner flag still exists: %v", f)
+	}
+}
+
+func TestEntrypointCommand(t *testing.T) {
+	home := t.TempDir()
+	runtimeDir := filepath.Join(home, "runtime")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	t.Setenv("BSB_ENTRYPOINT", "")
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+
+	_, err := execRoot(t, "entrypoint")
+	if got := exitCode(err); got != 1 {
+		t.Fatalf("direct entrypoint exit code = %d, want 1 (err %v)", got, err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "entrypoint must be launched by bsb enter") {
+		t.Fatalf("direct entrypoint error = %v, want launcher requirement", err)
+	}
+	if _, err := os.Stat(runtimeDir); !os.IsNotExist(err) {
+		t.Errorf("direct entrypoint created runtime dir or returned an unexpected stat error: %v", err)
+	}
+
+	for _, args := range [][]string{{}, {"__complete", ""}} {
+		out, err := execRoot(t, args...)
+		if err != nil {
+			t.Fatalf("bsb %v: %v", args, err)
+		}
+		if strings.Contains(out, "entrypoint") {
+			t.Errorf("bsb %v exposed the hidden entrypoint:\n%s", args, out)
+		}
 	}
 }
 
@@ -110,6 +146,8 @@ func TestUsageErrors(t *testing.T) {
 		{"boxes takes no args", []string{"boxes", "extra"}},
 		{"ls takes no dirs", []string{box, "ls", "/a"}},
 		{"unknown flag", []string{box, "ls", "--bogus"}},
+		{"old inner flag is removed", []string{"--inner"}},
+		{"entrypoint takes no args", []string{"entrypoint", "extra"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
 		{"devshell not scoped to enter", []string{box, "enter", "someref", "--devshell", "/a"}},
 		{"flag not scoped to ls", []string{box, "ls", "--ro-bind", "/a"}},

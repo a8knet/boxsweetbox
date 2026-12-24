@@ -76,13 +76,13 @@ func TestRunArgsGolden(t *testing.T) {
 
 func TestEnterArgsGolden(t *testing.T) {
 	got := EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb")
-	want := []string{"exec", "-i", "-t", "-w", "/home/u/proj", "bsb-example-myproj-1de05146",
-		"/nix/store/abc-bsb/bin/bsb", "--inner"}
+	want := []string{"exec", "-i", "-t", "-e", "BSB_ENTRYPOINT=1", "-w", "/home/u/proj", "bsb-example-myproj-1de05146",
+		"/nix/store/abc-bsb/bin/bsb", "entrypoint"}
 	if !slices.Equal(got, want) {
 		t.Errorf("EnterArgs(tty) = %q, want %q", got, want)
 	}
 	got = EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self")
-	want = []string{"exec", "-i", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "--inner"}
+	want = []string{"exec", "-i", "-e", "BSB_ENTRYPOINT=1", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "entrypoint"}
 	if !slices.Equal(got, want) {
 		t.Errorf("EnterArgs(no tty) = %q, want %q", got, want)
 	}

@@ -1,12 +1,60 @@
-package inner
+package entrypoint
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestAuthorize(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		wantErr bool
+		wantEnv string
+	}{
+		{name: "missing", value: "", wantErr: true, wantEnv: ""},
+		{name: "wrong", value: "0", wantErr: true, wantEnv: "0"},
+		{name: "valid", value: EnvValue, wantEnv: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvName, tc.value)
+			err := authorize()
+			if tc.wantErr {
+				if !errors.Is(err, errMissingMarker) {
+					t.Fatalf("authorize() error = %v, want errMissingMarker", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got := os.Getenv(EnvName); got != tc.wantEnv {
+				t.Errorf("%s after authorize = %q, want %q", EnvName, got, tc.wantEnv)
+			}
+		})
+	}
+}
+
+func TestRunRejectsDirectInvocation(t *testing.T) {
+	home := t.TempDir()
+	runtimeDir := filepath.Join(home, "runtime")
+	t.Setenv(EnvName, "")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	for _, key := range []string{"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, filepath.Join(home, key))
+	}
+	if err := Run(); !errors.Is(err, errMissingMarker) {
+		t.Fatalf("Run() error = %v, want errMissingMarker", err)
+	}
+	if _, err := os.Stat(runtimeDir); !os.IsNotExist(err) {
+		t.Errorf("direct invocation created runtime dir or returned an unexpected stat error: %v", err)
+	}
+}
 
 func TestPrepare(t *testing.T) {
 	dir := t.TempDir()

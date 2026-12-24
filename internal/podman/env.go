@@ -16,7 +16,7 @@ import (
 // file contributes explicit KEY=VALUE entries. Two names resolve from the
 // spec instead of the host env: PATH gets sandboxPath prepended so the tool
 // set resolves inside the container for every podman exec, not just the
-// interactive --inner shell, and BSB_APP comes from appName so the
+// interactive entrypoint shell, and BSB_APP comes from appName so the
 // container process carries it. Helpers podman spawns (e.g. the pasta netns
 // helper) inherit the podman process env, not the container -e env, so the
 // launcher exports BSB_APP itself (cmd/bsb exportAppName) to reach them.

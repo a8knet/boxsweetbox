@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"bsb/internal/inner"
+	"bsb/internal/entrypoint"
 	"bsb/internal/meta"
 	"bsb/internal/podman"
 	"bsb/internal/spec"
@@ -75,13 +75,14 @@ func (m dryRunMode) enabled() bool  { return m != dryRunOff }
 func (m dryRunMode) readOnly() bool { return m == dryRunRO }
 
 // newRootCmd builds the whole command tree: the root, one group per embedded
-// box, the "all" pseudo-box, and the "boxes" listing command. Boxes are runtime
-// data from the embedded specs, so the tree is generated at startup rather
-// than declared statically; cobra then provides per-subcommand help, usage
+// box, the "all" pseudo-box, the "boxes" listing command, and the hidden
+// entrypoint. Boxes are runtime data from the embedded specs, so the tree is
+// generated at startup rather than declared statically; cobra then provides
+// per-subcommand help, usage
 // errors and shell completion natively.
 func newRootCmd() *cobra.Command {
 	var dryRun dryRunMode
-	var verbose, innerMode bool
+	var verbose bool
 
 	root := &cobra.Command{
 		Use:   prog,
@@ -94,17 +95,12 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 		Args:          rootArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if innerMode {
-				return inner.Run()
-			}
 			return cmd.Help()
 		},
 	}
 	root.PersistentFlags().Var(&dryRun, "dry-run", "ro=read-only (default), live=Nix writes")
 	root.PersistentFlags().Lookup("dry-run").NoOptDefVal = "ro"
 	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "log commands and exit codes; dry-run wins")
-	root.Flags().BoolVar(&innerMode, "inner", false, "in-container entry point (internal)")
-	_ = root.Flags().MarkHidden("inner")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		// keep pflag's message ("unknown flag: ..."): fang recognizes the
 		// prefix as a usage error and suggests --help
@@ -114,8 +110,22 @@ func newRootCmd() *cobra.Command {
 	for _, box := range spec.Boxes() {
 		root.AddCommand(newBoxCmd(box, &dryRun, &verbose))
 	}
-	root.AddCommand(newAllCmd(&dryRun, &verbose), newBoxesCmd())
+	root.AddCommand(newAllCmd(&dryRun, &verbose), newBoxesCmd(), newEntrypointCmd())
 	return root
+}
+
+// newEntrypointCmd builds the hidden internal command used only through
+// podman exec with the launcher marker.
+func newEntrypointCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    entrypoint.Command,
+		Short:  "Run the internal interactive-shell entrypoint",
+		Hidden: true,
+		Args:   usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return entrypoint.Run()
+		},
+	}
 }
 
 // rootArgs rejects leftover positional args on the root: command traversal
