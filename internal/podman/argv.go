@@ -133,7 +133,13 @@ func Mounts(ro, rw, try, tryRO, projects []string, createMissing bool) ([]string
 		if dst == "" {
 			dst = src
 		}
-		mounts = append(mounts, naming.Realpath(src)+":"+dst+":"+opts)
+		realpath := naming.Realpath
+		if opts == "rw" {
+			// Only rw mounts may be created later, so only they need a
+			// canonical path for a currently missing source.
+			realpath = naming.RealpathAllowMissing
+		}
+		mounts = append(mounts, realpath(src)+":"+dst+":"+opts)
 	}
 	srcOf := func(entry string) string {
 		src, _, _ := strings.Cut(entry, ":")

@@ -55,14 +55,6 @@ func TestMatchContainerID(t *testing.T) {
 	}
 }
 
-func TestAlreadyRunningDownHint(t *testing.T) {
-	const name = "bsb-vibe-proj-a1b2c3d4"
-	want := "bsb vibe down " + name
-	if got := alreadyRunningDownHint(prog, "vibe", name); got != want {
-		t.Errorf("alreadyRunningDownHint() = %q, want %q", got, want)
-	}
-}
-
 func TestPromptDownAll(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -235,7 +227,7 @@ func TestRunExecWithRunner(t *testing.T) {
 
 func TestRunUpContainerState(t *testing.T) {
 	project := t.TempDir()
-	name, _, _, err := naming.Resolve("vibe", []string{project}, nil)
+	name, _, _, err := naming.Resolve("vibe", []string{project})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,59 +235,173 @@ func TestRunUpContainerState(t *testing.T) {
 	storageFailure := exec.Command("sh", "-c", "exit 125").Run()
 
 	cases := []struct {
-		name       string
-		existsErr  error
-		running    string
-		inspectErr error
-		wantCode   int
-		want       []string
-		dontWant   []string
+		name          string
+		existsErr     error
+		running       string
+		inspectErr    error
+		metaErr       error
+		imageErr      error
+		loadCode      int
+		metaRevision  string
+		metaRaw       string
+		forceRecreate bool
+		dryRun        dryRunMode
+		wantCode      int
+		wantMetaQuery bool
+		want          []string
+		dontWant      []string
 	}{
 		{
-			name:      "missing creates without prune",
+			name:      "missing creates without remove",
 			existsErr: missing,
 			want:      []string{"podman run "},
 			dontWant:  []string{"prune", "podman rm "},
 		},
 		{
-			name:     "stopped replaces exact container",
-			running:  "false",
-			want:     []string{"podman rm -f " + name, "podman run "},
-			dontWant: []string{"prune"},
+			name:          "stopped same revision replaces exact container",
+			running:       "false",
+			metaRevision:  "test-revision",
+			wantMetaQuery: true,
+			want:          []string{"podman rm -f " + name, "podman run "},
+			dontWant:      []string{"prune"},
 		},
 		{
-			name:     "running reuses container",
-			running:  "true",
-			dontWant: []string{"prune", "podman rm ", "podman run "},
+			name:          "running same revision reuses container",
+			running:       "true",
+			metaRevision:  "test-revision",
+			wantMetaQuery: true,
+			dontWant:      []string{"prune", "podman rm ", "podman run "},
+		},
+		{
+			name:          "running drift aborts",
+			running:       "true",
+			metaRevision:  "other-revision",
+			wantCode:      1,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
+		},
+		{
+			name:          "stopped drift aborts",
+			running:       "false",
+			metaRevision:  "other-revision",
+			wantCode:      1,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
+		},
+		{
+			name:          "missing revision aborts",
+			running:       "true",
+			wantCode:      1,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
+		},
+		{
+			name:          "malformed revision aborts",
+			running:       "true",
+			metaRaw:       "not-json",
+			wantCode:      1,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
+		},
+		{
+			name:          "force recreate replaces running container",
+			running:       "true",
+			metaRevision:  "other-revision",
+			forceRecreate: true,
+			want:          []string{"podman rm -f " + name, "podman run "},
+			dontWant:      []string{"prune"},
+		},
+		{
+			name:          "force recreate missing only creates",
+			existsErr:     missing,
+			forceRecreate: true,
+			want:          []string{"podman run "},
+			dontWant:      []string{"podman rm "},
+		},
+		{
+			name:          "load failure preserves old container",
+			running:       "false",
+			metaRevision:  "test-revision",
+			imageErr:      errors.New("missing image"),
+			loadCode:      7,
+			wantCode:      7,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
 		},
 		{
 			name:      "exists operational error aborts",
 			existsErr: storageFailure,
 			wantCode:  1,
-			dontWant:  []string{"prune", "podman rm ", "podman run "},
+			dontWant:  []string{"podman rm ", "podman run "},
 		},
 		{
-			name:       "inspect operational error aborts",
+			name:       "running inspect operational error aborts",
 			inspectErr: storageFailure,
 			wantCode:   1,
-			dontWant:   []string{"prune", "podman rm ", "podman run "},
+			dontWant:   []string{"podman rm ", "podman run "},
+		},
+		{
+			name:          "meta inspect operational error aborts",
+			running:       "true",
+			metaErr:       storageFailure,
+			wantCode:      1,
+			wantMetaQuery: true,
+			dontWant:      []string{"podman rm ", "podman run "},
+		},
+		{
+			name:     "read-only running skips revision comparison",
+			running:  "true",
+			dryRun:   dryRunRO,
+			dontWant: []string{"podman rm ", "podman run "},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
+			metaQueries := 0
+			mode := tc.dryRun
+			if mode == dryRunOff {
+				mode = dryRunLive
+			}
 			r := &runner{
-				dryRun: dryRunLive,
-				out:    &out,
+				dryRun:        mode,
+				out:           &out,
+				forceRecreate: tc.forceRecreate,
+				revisionFn: func(upConfiguration) (string, error) {
+					if mode.readOnly() {
+						t.Error("read-only dry-run called revisionFn")
+					}
+					return "test-revision", nil
+				},
+				loadImageFn: func(string) int {
+					return tc.loadCode
+				},
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 0 && args[0] == "image" {
+						if tc.imageErr != nil {
+							return "", tc.imageErr
+						}
 						return "image", nil
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
 						return "", tc.existsErr
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+							metaQueries++
+							if tc.metaErr != nil {
+								return "", tc.metaErr
+							}
+							if tc.metaRaw != "" {
+								return tc.metaRaw, nil
+							}
+							encoded, err := meta.Encode(meta.Meta{Version: meta.Version, Project: project, Revision: tc.metaRevision})
+							if err != nil {
+								t.Fatal(err)
+							}
+							return encoded, nil
+						}
 						return tc.running, tc.inspectErr
 					}
 					t.Fatalf("unexpected podman query: %v", args)
@@ -306,6 +412,13 @@ func TestRunUpContainerState(t *testing.T) {
 			code := runUpWithRunner(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil)
 			if code != tc.wantCode {
 				t.Errorf("runUp() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
+			}
+			wantMetaQueries := 0
+			if tc.wantMetaQuery {
+				wantMetaQueries = 1
+			}
+			if metaQueries != wantMetaQueries {
+				t.Errorf("meta queries = %d, want %d", metaQueries, wantMetaQueries)
 			}
 			for _, want := range tc.want {
 				if !strings.Contains(out.String(), want) {
@@ -318,6 +431,113 @@ func TestRunUpContainerState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunUpLiveDryRunMissingMount(t *testing.T) {
+	project := t.TempDir()
+	missingDir := filepath.Join(project, "new-mount")
+	missing := exec.Command("sh", "-c", "exit 1").Run()
+	var out bytes.Buffer
+	r := &runner{
+		dryRun: dryRunLive,
+		out:    &out,
+		queryFn: func(args ...string) (string, error) {
+			if len(args) > 0 && args[0] == "image" {
+				return "image", nil
+			}
+			if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+				return "", missing
+			}
+			t.Fatalf("unexpected podman query: %v", args)
+			return "", nil
+		},
+	}
+	s := spec.Spec{Image: "localhost/test:latest", MountsRW: []string{missingDir}}
+	if code := runUpWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
+	}
+	want := filepath.Join(naming.Realpath(project), "new-mount") + ":" + missingDir + ":rw"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("output missing canonical mount %q:\n%s", want, out.String())
+	}
+	if strings.Contains(out.String(), "-v :") {
+		t.Errorf("output contains an empty mount source:\n%s", out.String())
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Errorf("live dry-run created the mount dir: %v", err)
+	}
+}
+
+func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
+	project := t.TempDir()
+	missingDir := filepath.Join(project, "new-mount")
+	s := spec.Spec{
+		Image:       "localhost/test:latest",
+		MountsRW:    []string{missingDir},
+		EnvPass:     []string{"PATH", "TERM"},
+		EnvPrefixes: []string{"BSB_*"},
+	}
+	missing := exec.Command("sh", "-c", "exit 1").Run()
+	t.Setenv("PATH", "/first/path")
+	t.Setenv("TERM", "first-term")
+	t.Setenv("BSB_TEST_VALUE", "first")
+	var storedMeta string
+
+	newRunner := func(exists bool) *runner {
+		return &runner{
+			out: &bytes.Buffer{},
+			queryFn: func(args ...string) (string, error) {
+				if len(args) > 0 && args[0] == "image" {
+					return "image", nil
+				}
+				if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+					if exists {
+						return "", nil
+					}
+					return "", missing
+				}
+				if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+					if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+						return storedMeta, nil
+					}
+					return "true", nil
+				}
+				t.Fatalf("unexpected podman query: %v", args)
+				return "", nil
+			},
+			runExitFn: func(args ...string) int {
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "--label" && strings.HasPrefix(args[i+1], meta.Label+"=") {
+						storedMeta = strings.TrimPrefix(args[i+1], meta.Label+"=")
+					}
+				}
+				return 0
+			},
+		}
+	}
+
+	first := newRunner(false)
+	if code := runUpWithRunner(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+		t.Fatalf("first up code = %d, want 0", code)
+	}
+	if storedMeta == "" {
+		t.Fatal("first up did not store metadata")
+	}
+	if _, err := os.Stat(missingDir); err != nil {
+		t.Fatalf("mount dir was not created: %v", err)
+	}
+
+	t.Setenv("PATH", "/second/path")
+	t.Setenv("TERM", "second-term")
+	t.Setenv("BSB_TEST_VALUE", "second")
+	second := newRunner(true)
+	second.runExitFn = func(args ...string) int {
+		t.Fatalf("second up unexpectedly recreated with %v", args)
+		return 0
+	}
+	if code := runUpWithRunner(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+		t.Fatalf("second up code = %d, want reuse with code 0", code)
 	}
 }
 

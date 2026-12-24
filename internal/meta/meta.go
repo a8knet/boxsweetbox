@@ -1,11 +1,14 @@
 // Package meta is the bsb container metadata that travels inside the
 // bsb.meta podman label as a single JSON document: the working project
-// dir, the user-passed mounts with their modes, and the --package attrs.
+// dir, the user-passed mounts with their modes, the --package attrs, and the
+// revision digest.
 // The flat labels (app=bsb, box=<name>) stay separate: podman label
 // filters cannot see inside JSON, so filtering keeps working on them.
 package meta
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 )
@@ -29,6 +32,7 @@ type Meta struct {
 	Project  string   `json:"project"`
 	Mounts   []Mount  `json:"mounts"`
 	Packages []string `json:"packages,omitempty"`
+	Revision string   `json:"revision,omitempty"`
 }
 
 // Encode serializes m as the compact single-line label value.
@@ -55,4 +59,14 @@ func Decode(s string) (Meta, error) {
 		return Meta{}, fmt.Errorf("decode meta: missing project")
 	}
 	return m, nil
+}
+
+// Revision returns the full lowercase hex SHA256 digest of v's JSON encoding.
+func Revision(v any) (string, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return "", fmt.Errorf("marshal revision: %w", err)
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:]), nil
 }

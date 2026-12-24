@@ -165,6 +165,7 @@ func newBoxCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 
 func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
+	var recreate bool
 
 	cmd := &cobra.Command{
 		Use:   "up [dir...]",
@@ -173,7 +174,8 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			"or recreate it when stopped, without attaching. " +
 			"The first dir is the project and workdir; only its devShell is used by default. " +
 			"Additional dirs are plain mounts unless selected with --devshell. " +
-			"The container name is derived from the dirs, so the same dir set always lands in the same container. " +
+			"The container name derives from the first dir; other settings form a configuration revision. " +
+			"If an existing container has a different revision, up stops; rerun with --recreate to replace it. " +
 			"Prints the container ID on success; pass it to enter, exec, or down. " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
 			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
@@ -185,7 +187,7 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 				return err
 			}
 			return exitCodeErr(runUp(
-				prog, box, s, args, roBinds, unsafeBinds, packages, devShells,
+				prog, box, s, args, roBinds, unsafeBinds, packages, devShells, recreate,
 				*dryRun, *verbose, cmd.OutOrStdout(),
 			))
 		},
@@ -194,6 +196,7 @@ func newUpCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
 	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable)")
 	cmd.Flags().StringArrayVar(&devShells, "devshell", nil, "include devShell env and packages from a mounted dir (repeatable)")
+	cmd.Flags().BoolVar(&recreate, "recreate", false, "replace the container and delete its writable layer")
 	return cmd
 }
 

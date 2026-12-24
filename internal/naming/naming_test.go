@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -75,6 +76,41 @@ func TestRealpathNonexistent(t *testing.T) {
 	}
 }
 
+func TestRealpathAllowMissing(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	missing := filepath.Join(link, "a", "b")
+	want := filepath.Join(real, "a", "b")
+	if got := RealpathAllowMissing(missing); got != want {
+		t.Errorf("RealpathAllowMissing(%q) = %q, want %q", missing, got, want)
+	}
+	if _, err := os.Stat(filepath.Join(real, "a")); !os.IsNotExist(err) {
+		t.Errorf("RealpathAllowMissing created a path component: %v", err)
+	}
+	if got := RealpathAllowMissing(real); got != Realpath(real) {
+		t.Errorf("existing path = %q, want %q", got, Realpath(real))
+	}
+	if got := RealpathAllowMissing(""); got != "" {
+		t.Errorf("empty path = %q, want empty", got)
+	}
+
+	loop := filepath.Join(root, "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if got := RealpathAllowMissing(loop); got != "" {
+		t.Errorf("symlink loop = %q, want empty on resolution failure", got)
+	}
+}
+
 func TestResolve(t *testing.T) {
 	dir := t.TempDir()
 	proj := filepath.Join(dir, "My Project")
@@ -86,7 +122,7 @@ func TestResolve(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	name, project, projects, err := Resolve("opencode", []string{proj, home}, nil)
+	name, project, projects, err := Resolve("opencode", []string{proj, home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,48 +130,62 @@ func TestResolve(t *testing.T) {
 		t.Errorf("project = %q, want %q", project, want)
 	}
 	wantProjects := SortUnique([]string{Realpath(proj), Realpath(home)})
-	if len(projects) != len(wantProjects) {
+	if !slices.Equal(projects, wantProjects) {
 		t.Fatalf("projects = %q, want %q", projects, wantProjects)
 	}
-	for i := range wantProjects {
-		if projects[i] != wantProjects[i] {
-			t.Fatalf("projects = %q, want %q", projects, wantProjects)
-		}
-	}
-	wantName := "bsb-opencode-" + Slug("My Project") + "-" + Digest(projects)
+	wantName := "bsb-opencode-my-project-" + Digest([]string{project})
 	if name != wantName {
 		t.Errorf("name = %q, want %q", name, wantName)
 	}
-	if name != "bsb-opencode-my-project-"+Digest(projects) {
-		t.Errorf("unexpected slug in name %q", name)
-	}
 
-	// digestExtra (e.g. --unsafe-bind dirs) joins the name digest without
-	// becoming a project dir
-	nameExtra, projectExtra, projectsExtra, err := Resolve("opencode", []string{proj}, []string{Realpath(home)})
+	// The secondary home dir is in projects above, but removing it leaves the
+	// name unchanged.
+	primaryName, primaryProject, primaryProjects, err := Resolve("opencode", []string{proj})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if projectExtra != Realpath(proj) || len(projectsExtra) != 1 {
-		t.Errorf("project/projects = %q/%q, want only the arg", projectExtra, projectsExtra)
+	if primaryName != name {
+		t.Errorf("name with secondary dir = %q, want primary-only name %q", name, primaryName)
 	}
-	wantExtra := "bsb-opencode-" + Slug("My Project") + "-" + Digest(SortUnique([]string{Realpath(proj), Realpath(home)}))
-	if nameExtra != wantExtra {
-		t.Errorf("name with digestExtra = %q, want %q", nameExtra, wantExtra)
+	if primaryProject != Realpath(proj) {
+		t.Errorf("primary project = %q, want %q", primaryProject, Realpath(proj))
+	}
+	if want := []string{Realpath(proj)}; !slices.Equal(primaryProjects, want) {
+		t.Errorf("primary projects = %q, want %q", primaryProjects, want)
+	}
+
+	// Changing which dir is primary changes the name, while the mount list
+	// remains the same sorted unique set.
+	reversedName, reversedProject, reversedProjects, err := Resolve("opencode", []string{home, proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reversedProject != Realpath(home) {
+		t.Errorf("reversed project = %q, want %q", reversedProject, Realpath(home))
+	}
+	if !slices.Equal(reversedProjects, wantProjects) {
+		t.Errorf("reversed projects = %q, want %q", reversedProjects, wantProjects)
+	}
+	if reversedName == name {
+		t.Errorf("changing primary dir left name unchanged at %q", reversedName)
+	}
+	wantReversedName := "bsb-opencode-home-" + Digest([]string{reversedProject})
+	if reversedName != wantReversedName {
+		t.Errorf("reversed name = %q, want %q", reversedName, wantReversedName)
 	}
 
 	// no args: usage error, there is no implicit default directory
-	if _, _, _, err := Resolve("opencode", nil, nil); !errors.Is(err, ErrUsage) {
+	if _, _, _, err := Resolve("opencode", nil); !errors.Is(err, ErrUsage) {
 		t.Errorf("Resolve(nil) err = %v, want ErrUsage", err)
 	}
 
 	// nonexistent dir: usage error instead of an empty digest entry
-	if _, _, _, err := Resolve("opencode", []string{filepath.Join(dir, "nope")}, nil); !errors.Is(err, ErrUsage) {
+	if _, _, _, err := Resolve("opencode", []string{filepath.Join(dir, "nope")}); !errors.Is(err, ErrUsage) {
 		t.Errorf("Resolve(nonexistent) err = %v, want ErrUsage", err)
 	}
 
 	// invalid box name: usage error
-	if _, _, _, err := Resolve("Bad_Box", []string{proj}, nil); !errors.Is(err, ErrUsage) {
+	if _, _, _, err := Resolve("Bad_Box", []string{proj}); !errors.Is(err, ErrUsage) {
 		t.Errorf("Resolve(Bad_Box) err = %v, want ErrUsage", err)
 	}
 }

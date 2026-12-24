@@ -31,9 +31,12 @@ type runner struct {
 	out              io.Writer
 	queryFn          func(args ...string) (string, error)
 	runExitFn        func(args ...string) int
+	loadImageFn      func(stream string) int
 	confirmDownAllFn func(count int) (bool, error)
 	nixResolveFn     func(ref string) ([]string, error)
 	nixPrintEnvFn    func(dir, nixpkgsPath string) (data, errOut []byte, err error)
+	forceRecreate    bool
+	revisionFn       func(upConfiguration) (string, error)
 }
 
 func (r *runner) show(args []string) {
@@ -119,6 +122,11 @@ func (r *runner) query(args ...string) (string, error) {
 // loadImage streams the image tarball into podman load.
 func (r *runner) loadImage(stream string) int {
 	r.showLoad(stream)
+	if r.loadImageFn != nil {
+		code := r.loadImageFn(stream)
+		r.report(code)
+		return code
+	}
 	if r.dryRun.enabled() {
 		return 0
 	}
@@ -446,12 +454,27 @@ func runExecWithRunner(r *runner, prog, box, id string, command []string, intera
 	return r.run(podman.ExecArgs(name, interactive, tty, command)...)
 }
 
-func alreadyRunningDownHint(prog, box, name string) string {
-	return fmt.Sprintf("%s %s down %s", prog, box, name)
+type upConfiguration struct {
+	Version        int       `json:"version"`
+	Spec           spec.Spec `json:"spec"`
+	Dirs           []string  `json:"dirs"`
+	DevEnv         []string  `json:"devEnv"`
+	ExtraPath      []string  `json:"extraPath"`
+	EnvFileEntries []string  `json:"envFileEntries"`
+	Mounts         []string  `json:"mounts"`
+	Meta           meta.Meta `json:"meta"`
 }
 
-func runUp(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+type upAction int
+
+const (
+	upReuse upAction = iota
+	upCreate
+	upReplace
+)
+
+func runUp(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, recreate bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
+	r := &runner{dryRun: dryRun, verbose: verbose, out: out, forceRecreate: recreate}
 	return runUpWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
 }
 
@@ -464,7 +487,7 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	for _, d := range unsafeBinds {
 		fmt.Fprintf(os.Stderr, "%s: warning: --unsafe-bind mounts %s read-write into the sandbox\n", prog, d)
 	}
-	name, project, projects, err := naming.Resolve(box, dirs, unsafe)
+	name, project, projects, err := naming.Resolve(box, dirs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 2
@@ -480,10 +503,21 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	}
 	uid := strconv.Itoa(os.Getuid())
 
-	// record what the user passed in the bsb.meta label: the working
-	// project, the actually-mounted user dirs with their modes (ro-binds
-	// missing on the host are skipped, mirroring ExtraROMounts) and the
-	// package attrs
+	// Keep canonical argument order for the revision while mounts remain a
+	// sorted unique set. Duplicate arguments do not change desired state.
+	orderedDirs := make([]string, 0, len(dirs))
+	seenDirs := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		real := naming.Realpath(d)
+		if seenDirs[real] {
+			continue
+		}
+		seenDirs[real] = true
+		orderedDirs = append(orderedDirs, real)
+	}
+
+	// Record the user-passed project, actual mounts, and package attrs in the
+	// base metadata. The configuration revision is added after Nix resolution.
 	metaMounts := make([]meta.Mount, 0, len(projects)+len(roBinds)+len(unsafe))
 	for _, p := range projects {
 		metaMounts = append(metaMounts, meta.Mount{Src: p, Mode: "rw"})
@@ -496,18 +530,14 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	for _, d := range unsafe {
 		metaMounts = append(metaMounts, meta.Mount{Src: d, Mode: "rw"})
 	}
-	metaJSON, err := meta.Encode(meta.Meta{
+	desiredMeta := meta.Meta{
 		Version:  meta.Version,
 		Project:  project,
 		Mounts:   metaMounts,
 		Packages: packages,
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
 	}
 
-	// resolve CLI extras before any podman command so a bad attr aborts early
+	// Resolve CLI extras before any podman command so a bad attr aborts early.
 	extraPath, err := resolvePackages(prog, s, packages, r)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, prog+":", err)
@@ -520,66 +550,108 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	}
 	extraPath = append(extraPath, devPath...)
 
-	if _, err := r.query(podman.ImageExistsArgs(s.Image)...); err != nil {
-		var code int
-		r.phase("loading image "+s.Image, func() {
-			code = r.loadImage(s.ImageStream)
-		})
-		if code != 0 {
-			return code
-		}
-	}
-
-	start := false
-	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
-		if !podman.IsContainerMissing(err) {
-			fmt.Fprintf(os.Stderr, "%s: cannot check container %s: %v\n", prog, name, err)
-			return 1
-		}
-		start = true
-	} else if running, err := r.query(podman.InspectRunningArgs(name)...); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
+	// Host environment values are runtime input, not box configuration, so
+	// they are deliberately excluded from the revision. Env-file contents and
+	// resolved devShell/package outputs are configuration and remain included.
+	envFileEntries, err := podman.ParseEnvFile(s.EnvFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, prog+":", err)
 		return 1
-	} else if running != "true" {
-		// Rebuild only the exact stopped container with the current image,
-		// mounts, and working directory instead of resuming stale state.
-		if code := r.silent(podman.RemoveArgs(name)...); code != 0 {
-			return code
+	}
+
+	buildMounts := func(createMissing bool) ([]string, error) {
+		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, createMissing)
+		if err != nil {
+			return nil, err
 		}
-		start = true
+		mounts = append(mounts, podman.ExtraROMounts(roBinds)...)
+		mounts = append(mounts, podman.UnsafeMounts(unsafeBinds)...)
+		return mounts, nil
+	}
+	// Revision comparison must not create missing host dirs. Real creation
+	// rebuilds the mount list with creation enabled only after reconciliation.
+	mounts, err := buildMounts(false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, prog+":", err)
+		return 1
 	}
 
-	// CLI extras and the devShell env only take effect when the container is
-	// (re)created; starting an already running one would silently drop them
-	devApplied := len(devPath) > 0 || len(devEnv) > 0
-	hasCreateOnlyExtras := len(roBinds) > 0 ||
-		len(unsafeBinds) > 0 ||
-		len(packages) > 0 ||
-		len(devShells) > 0 ||
-		devApplied
-	if !start && hasCreateOnlyExtras {
-		fmt.Fprintf(os.Stderr, "%s: warning: --ro-bind/--unsafe-bind/--package/--devshell and the devShell env only apply when the container is created; "+
-			"%s is already running, remove it first with: %s\n",
-			prog, name, alreadyRunningDownHint(prog, box, name))
+	baseMeta := desiredMeta
+	configuration := func() upConfiguration {
+		return upConfiguration{
+			Version:        meta.Version,
+			Spec:           s,
+			Dirs:           orderedDirs,
+			DevEnv:         devEnv,
+			ExtraPath:      extraPath,
+			EnvFileEntries: envFileEntries,
+			Mounts:         mounts,
+			Meta:           baseMeta,
+		}
+	}
+	revision, err := r.upRevision(configuration())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, prog+":", err)
+		return 1
+	}
+	desiredMeta.Revision = revision
+	metaJSON, err := meta.Encode(desiredMeta)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, prog+":", err)
+		return 1
 	}
 
-	if start {
+	action, code := r.reconcileUp(prog, name, revision)
+	if code != 0 {
+		return code
+	}
+	if action != upReuse {
+		if _, err := r.query(podman.ImageExistsArgs(s.Image)...); err != nil {
+			var loadCode int
+			r.phase("loading image "+s.Image, func() {
+				loadCode = r.loadImage(s.ImageStream)
+			})
+			if loadCode != 0 {
+				return loadCode
+			}
+		}
+
 		envs, err := podman.EnvArgs(s, os.Environ(), extraPath)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, prog+":", err)
 			return 1
 		}
-		// devShell vars go first so spec/envFile entries win on conflict
-		// (podman applies the last -e for a duplicated key)
+		// DevShell vars go first so spec/envFile entries win on conflict
+		// (podman applies the last -e for a duplicated key).
 		envs = append(devEnv, envs...)
-		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, !r.dryRun.enabled())
-		if err != nil {
-			fmt.Fprintln(os.Stderr, prog+":", err)
-			return 1
+
+		if !r.dryRun.enabled() {
+			mounts, err = buildMounts(true)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, prog+":", err)
+				return 1
+			}
+			// Store the revision of the configuration actually created after
+			// mount creation, not the comparison snapshot.
+			revision, err = r.upRevision(configuration())
+			if err != nil {
+				fmt.Fprintln(os.Stderr, prog+":", err)
+				return 1
+			}
+			desiredMeta.Revision = revision
+			metaJSON, err = meta.Encode(desiredMeta)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, prog+":", err)
+				return 1
+			}
 		}
-		mounts = append(mounts, podman.ExtraROMounts(roBinds)...)
-		mounts = append(mounts, podman.UnsafeMounts(unsafeBinds)...)
-		var code int
+		// All failure-prone preparation happens before the old container is
+		// removed, so a failed load or build leaves the old container intact.
+		if action == upReplace {
+			if code := r.silent(podman.RemoveArgs(name)...); code != 0 {
+				return code
+			}
+		}
 		r.phase("starting container "+name, func() {
 			code = r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...)
 		})
@@ -588,11 +660,77 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 		}
 	}
 	if !r.dryRun.enabled() {
-		// the ID enter, exec, and down take, on both the created and the
-		// already-running path
+		// The ID enter, exec, and down take, on both the created and the
+		// already-running path.
 		fmt.Fprintln(r.out, name)
 	}
 	return 0
+}
+
+func (r *runner) upRevision(configuration upConfiguration) (string, error) {
+	if r.dryRun.readOnly() {
+		return "<unresolved>", nil
+	}
+	if r.revisionFn != nil {
+		return r.revisionFn(configuration)
+	}
+	return meta.Revision(configuration)
+}
+
+// reconcileUp chooses the next action without mutating container state.
+// Missing containers are created; identical running containers are reused;
+// identical stopped containers are replaced. Missing or different revisions
+// stop for explicit reconciliation, and forceRecreate selects replacement
+// without comparing revisions. The caller removes after all preparation succeeds.
+func (r *runner) reconcileUp(prog, name, revision string) (upAction, int) {
+	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
+		if !podman.IsContainerMissing(err) {
+			fmt.Fprintf(os.Stderr, "%s: cannot check container %s: %v\n", prog, name, err)
+			return upReuse, 1
+		}
+		return upCreate, 0
+	}
+
+	running, err := r.query(podman.InspectRunningArgs(name)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
+		return upReuse, 1
+	}
+	if r.forceRecreate {
+		return upReplace, 0
+	}
+
+	if r.dryRun.readOnly() {
+		fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run cannot compare configuration revision of %s\n", prog, name)
+	} else {
+		raw, err := r.query(podman.InspectMetaArgs(name)...)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: cannot inspect configuration of %s: %v\n", prog, name, err)
+			return upReuse, 1
+		}
+		existing, decodeErr := meta.Decode(raw)
+		drift := false
+		switch {
+		case decodeErr != nil:
+			fmt.Fprintf(os.Stderr, "%s: cannot compare configuration of %s: %v\n", prog, name, decodeErr)
+			drift = true
+		case existing.Revision == "":
+			fmt.Fprintf(os.Stderr, "%s: container %s has no configuration revision\n", prog, name)
+			drift = true
+		case existing.Revision != revision:
+			fmt.Fprintf(os.Stderr, "%s: container %s has a different configuration\n", prog, name)
+			drift = true
+		}
+		if drift {
+			fmt.Fprintf(os.Stderr, "%s: rerun the same up command with --recreate to replace it\n", prog)
+			return upReuse, 1
+		}
+	}
+
+	if running != "true" {
+		return upReplace, 0
+	}
+	return upReuse, 0
 }
 
 // resolvePackages realises each --package name from the pinned nixpkgs and

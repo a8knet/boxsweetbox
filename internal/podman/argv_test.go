@@ -147,6 +147,34 @@ func TestMountsGolden(t *testing.T) {
 	}
 }
 
+func TestMountsMissingWithoutCreation(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "a", "b")
+	mounts, err := Mounts(nil, []string{missing}, nil, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(naming.Realpath(root), "a", "b") + ":" + missing + ":rw"}
+	if !slices.Equal(mounts, want) {
+		t.Errorf("Mounts() = %q, want %q", mounts, want)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a")); !os.IsNotExist(err) {
+		t.Errorf("Mounts created a missing parent: %v", err)
+	}
+}
+
+func TestMountsMissingROKeepsEmptySource(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	mounts, err := Mounts([]string{missing}, nil, nil, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{":" + missing + ":ro"}
+	if !slices.Equal(mounts, want) {
+		t.Errorf("Mounts() = %q, want %q", mounts, want)
+	}
+}
+
 func TestMountsPairedDst(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src")

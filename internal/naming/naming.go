@@ -1,6 +1,6 @@
 // Package naming computes the deterministic sandbox container name from the
-// CLI directory arguments, so re-running with the same project set lands in
-// the same container and differently named ones can never clash.
+// canonical primary project directory. Secondary project dirs are mounts only:
+// they do not affect the container name.
 package naming
 
 import (
@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -82,8 +83,7 @@ func SortUnique(paths []string) []string {
 }
 
 // Realpath returns the canonical absolute path of dir, or "" when it cannot
-// be resolved (e.g. a nonexistent path); the empty entry still participates
-// in the digest.
+// be resolved (e.g. a nonexistent path).
 func Realpath(dir string) string {
 	if dir == "" {
 		return ""
@@ -99,6 +99,44 @@ func Realpath(dir string) string {
 	return real
 }
 
+// RealpathAllowMissing returns the canonical absolute path even when the
+// final components do not exist. It resolves the nearest existing parent and
+// appends the missing components without creating them.
+func RealpathAllowMissing(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err == nil {
+		return real
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+
+	current := abs
+	var missing []string
+	for {
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		missing = append([]string{filepath.Base(current)}, missing...)
+		current = parent
+		real, err = filepath.EvalSymlinks(current)
+		if err == nil {
+			return filepath.Join(append([]string{real}, missing...)...)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+	}
+}
+
 // Name joins the parts as "bsb-<box>-<slug|home>-<digest>".
 func Name(box, slug, digest string) string {
 	if slug == "" {
@@ -107,13 +145,12 @@ func Name(box, slug, digest string) string {
 	return "bsb-" + box + "-" + slug + "-" + digest
 }
 
-// Resolve computes the container name from the raw CLI dir arguments: every
-// argument must exist and is realpath'ed, and with no arguments it fails -
-// there is no implicit default directory. digestExtra holds additional
-// realpath'ed dirs (e.g. --unsafe-bind) that join the name digest without
-// becoming project dirs. It returns the container name, the working directory
-// (the first argument before sorting) and the sorted unique project list.
-func Resolve(box string, args, digestExtra []string) (name, project string, projects []string, err error) {
+// Resolve returns the container name, the canonical primary project (the
+// first argument), and the sorted unique canonical project list for mounts.
+// Every argument must exist; with no arguments it fails because there is no
+// implicit default directory. Only the primary project affects the container
+// name. Secondary project dirs remain in the project list but do not affect it.
+func Resolve(box string, args []string) (name, project string, projects []string, err error) {
 	if !ValidBox(box) {
 		return "", "", nil, fmt.Errorf("%w: invalid box name %q", ErrUsage, box)
 	}
@@ -130,6 +167,6 @@ func Resolve(box string, args, digestExtra []string) (name, project string, proj
 	}
 	project = raw[0]
 	projects = SortUnique(raw)
-	name = Name(box, Slug(filepath.Base(project)), Digest(SortUnique(slices.Concat(projects, digestExtra))))
+	name = Name(box, Slug(filepath.Base(project)), Digest([]string{project}))
 	return name, project, projects, nil
 }

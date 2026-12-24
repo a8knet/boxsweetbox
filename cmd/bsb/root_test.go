@@ -211,7 +211,7 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("bsb %s up --help: %v", box, err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"--devshell", "only its devShell is used by default", "Additional dirs are plain mounts"} {
+	for _, want := range []string{"--devshell", "--recreate", "configuration revision", "only its devShell is used by default", "Additional dirs are plain mounts"} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)
 		}
@@ -334,7 +334,7 @@ func TestFlagScoping(t *testing.T) {
 	}
 
 	upCmd := findSub(t, boxCmd, "up")
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
 		if upCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("up missing flag --%s", flag)
 		}
@@ -343,7 +343,7 @@ func TestFlagScoping(t *testing.T) {
 	// Container commands complete IDs and have no lifecycle flags.
 	for _, sub := range []string{"down", "enter", "exec"} {
 		subCmd := findSub(t, boxCmd, sub)
-		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "yes"} {
+		for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "yes", "recreate"} {
 			if subCmd.Flags().Lookup(flag) != nil {
 				t.Errorf("%s unexpectedly has flag --%s", sub, flag)
 			}
@@ -361,7 +361,7 @@ func TestFlagScoping(t *testing.T) {
 	}
 
 	lsCmd := findSub(t, boxCmd, "ls")
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell"} {
+	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
 		if lsCmd.Flags().Lookup(flag) != nil {
 			t.Errorf("ls unexpectedly has flag --%s", flag)
 		}
