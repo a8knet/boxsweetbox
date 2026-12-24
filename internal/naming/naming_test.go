@@ -147,7 +147,7 @@ func TestValidBox(t *testing.T) {
 			t.Errorf("ValidBox(%q) = false, want true", b)
 		}
 	}
-	invalid := []string{"", "A", "Box", "a_b", "a b", "a/b", "-", "..", "café", "all"}
+	invalid := []string{"", "A", "Box", "a_b", "a b", "a/b", "-", "..", "café", "all", "boxes"}
 	for _, b := range invalid {
 		if ValidBox(b) {
 			t.Errorf("ValidBox(%q) = true, want false", b)

@@ -41,7 +41,7 @@ func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
 }
 
 // newRootCmd builds the whole command tree: the root, one group per embedded
-// box plus the "all" pseudo-box, each with its subcommands. Boxes are runtime
+// box, the "all" pseudo-box, and the "boxes" listing command. Boxes are runtime
 // data from the embedded specs, so the tree is generated at startup rather
 // than declared statically; cobra then provides per-subcommand help, usage
 // errors and shell completion natively.
@@ -53,7 +53,8 @@ func newRootCmd() *cobra.Command {
 		Short: "Podman sandbox launcher",
 		Long: prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
 			"start creates and starts a box container for the given project dirs without attaching, " +
-			"exec attaches to the running container, stop removes it, ls lists started boxes.",
+			"exec attaches to the running container, stop removes it, ls lists started boxes; " +
+			"boxes lists the configured boxes.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          rootArgs,
@@ -77,7 +78,7 @@ func newRootCmd() *cobra.Command {
 	for _, box := range spec.Boxes() {
 		root.AddCommand(newBoxCmd(box, &dryRun, &verbose))
 	}
-	root.AddCommand(newAllCmd(&dryRun, &verbose))
+	root.AddCommand(newAllCmd(&dryRun, &verbose), newBoxesCmd())
 	return root
 }
 
@@ -89,7 +90,7 @@ func rootArgs(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		return nil
 	}
-	return usageError{fmt.Errorf("unknown command %q for %q (known boxes: %s, or \"all\")", args[0], cmd.CommandPath(), strings.Join(spec.Boxes(), ", "))}
+	return usageError{fmt.Errorf("unknown command %q for %q (known boxes: %s, or \"all\" and \"boxes\")", args[0], cmd.CommandPath(), strings.Join(spec.Boxes(), ", "))}
 }
 
 // newBoxCmd builds the group of one embedded box: the group itself (help, or

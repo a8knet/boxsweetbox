@@ -22,10 +22,13 @@ var ErrUsage = errors.New("usage error")
 // alphanumeric so a box name can never be mistaken for a flag.
 var boxRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
-// ValidBox reports whether box is a valid box name. "all" is reserved for
-// the all-boxes subcommands and can never be a box.
+// ValidBox reports whether box is a valid box name. "all" and "boxes" are
+// reserved for root subcommands and can never be boxes.
 func ValidBox(box string) bool {
-	return box != "all" && boxRe.MatchString(box)
+	if box == "all" || box == "boxes" {
+		return false
+	}
+	return boxRe.MatchString(box)
 }
 
 // Slug folds a directory basename into a podman-safe slug: lowercase A-Z,

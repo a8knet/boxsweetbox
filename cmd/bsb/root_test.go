@@ -67,7 +67,7 @@ func TestTreeStructure(t *testing.T) {
 		t.Fatal("no embedded boxes")
 	}
 
-	want := append(slices.Clone(boxes), "all")
+	want := append(slices.Clone(boxes), "all", "boxes")
 	slices.Sort(want)
 	if got := subNames(root); !slices.Equal(got, want) {
 		t.Errorf("root subcommands = %v, want %v", got, want)
@@ -103,6 +103,7 @@ func TestUsageErrors(t *testing.T) {
 		{"all does not support exec", []string{"all", "exec"}},
 		{"all stop takes no dirs", []string{"all", "stop", "/a"}},
 		{"all ls takes no dirs", []string{"all", "ls", "/a"}},
+		{"boxes takes no args", []string{"boxes", "extra"}},
 		{"ls takes no dirs", []string{box, "ls", "/a"}},
 		{"unknown flag", []string{box, "ls", "--bogus"}},
 		{"flag not scoped to exec", []string{box, "exec", "--package", "x"}},
@@ -146,7 +147,7 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bare bsb: %v", err)
 	}
-	for _, b := range append(spec.Boxes(), "all") {
+	for _, b := range append(spec.Boxes(), "all", "boxes") {
 		if !strings.Contains(out, b) {
 			t.Errorf("root help missing %q", b)
 		}
@@ -251,7 +252,7 @@ func TestCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("__complete root: %v", err)
 	}
-	for _, b := range append(spec.Boxes(), "all") {
+	for _, b := range append(spec.Boxes(), "all", "boxes") {
 		if !strings.Contains(out, b) {
 			t.Errorf("root completion missing %q", b)
 		}
