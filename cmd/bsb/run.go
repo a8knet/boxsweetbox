@@ -318,6 +318,10 @@ func runExec(prog, box, id string, dryRun, verbose bool, out io.Writer) int {
 	return r.run(podman.ExecArgs(name, m.Project, stdoutIsTTY(), self)...)
 }
 
+func alreadyRunningStopHint(prog, box, name string) string {
+	return fmt.Sprintf("%s %s stop %s", prog, box, name)
+}
+
 func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, dryRun, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
@@ -419,8 +423,8 @@ func runStart(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, package
 		devApplied
 	if !start && hasCreateOnlyExtras {
 		fmt.Fprintf(os.Stderr, "%s: warning: --ro-bind/--unsafe-bind/--package/--devshell and the devShell env only apply when the container is created; "+
-			"%s is already running, stop it first with: %s %s stop %s\n",
-			prog, name, prog, box, strings.Join(dirs, " "))
+			"%s is already running, stop it first with: %s\n",
+			prog, name, alreadyRunningStopHint(prog, box, name))
 	}
 
 	if start {

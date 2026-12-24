@@ -53,6 +53,14 @@ func TestMatchContainerID(t *testing.T) {
 	}
 }
 
+func TestAlreadyRunningStopHint(t *testing.T) {
+	const name = "bsb-vibe-proj-a1b2c3d4"
+	want := "bsb vibe stop " + name
+	if got := alreadyRunningStopHint(prog, "vibe", name); got != want {
+		t.Errorf("alreadyRunningStopHint() = %q, want %q", got, want)
+	}
+}
+
 func TestLsMetas(t *testing.T) {
 	metaJSON, err := meta.Encode(meta.Meta{
 		Version: meta.Version,
