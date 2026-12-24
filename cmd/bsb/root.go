@@ -331,20 +331,31 @@ func newExecCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return cmd
 }
 
+const lsFormatHelp = "With --format, evaluate a Go template once per container. Fields: " +
+	".Box, .Name, .Status, .Project, .Mounts (each with .Src and .Mode), .Packages, and .Revision. " +
+	"Containers without usable metadata have empty metadata fields. A newline is added when the " +
+	"template does not end with one. The json function emits one JSON object per container " +
+	"(JSON Lines), as in --format '{{json .}}'."
+
+const lsFormatFlagHelp = "Go template per container; json helper emits JSON Lines"
+
 func newLsCmd(box string, dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	return &cobra.Command{
+	var format string
+	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List started containers with their meta",
 		Long: "List the box's started containers: ID, project dir, mounts with modes and " +
-			"packages, read from each container's meta label.",
+			"packages, read from each container's meta label.\n\n" + lsFormatHelp,
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return exitCodeErr(runLs(prog, box, *dryRun, *verbose, cmd.OutOrStdout()))
+			return runLs(prog, box, *dryRun, *verbose, format, cmd.OutOrStdout())
 		},
 	}
+	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
+	return cmd
 }
 
 // newAllCmd builds the "all" pseudo-box: down and ls act on every bsb
@@ -381,16 +392,19 @@ func newAllDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 }
 
 func newAllLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
-	return &cobra.Command{
+	var format string
+	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List every bsb container",
 		Long: "List every bsb container as compact box-and-name lines; " +
-			"use bsb <box> ls for per-container details.",
+			"use bsb <box> ls for per-container details.\n\n" + lsFormatHelp,
 		Args: usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return exitCodeErr(runLsAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
+			return runLsAll(prog, *dryRun, *verbose, format, cmd.OutOrStdout())
 		},
 	}
+	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
+	return cmd
 }
 
 // loadSpec reads the embedded spec of box and exports its app name into the

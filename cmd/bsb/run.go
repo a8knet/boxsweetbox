@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	"bsb/internal/meta"
@@ -321,12 +324,16 @@ func runDownAllWithRunner(r *runner, prog string, yes bool) int {
 	return 0
 }
 
-// psMetaFormat is the shared podman ps format for container meta: name,
+// psMetaFormat is the shared podman ps format for container completion: name,
 // bsb.meta label JSON, status, TAB-separated. Status comes last and is
 // never empty, so the TrimSpace in podman.Query cannot eat a structural
 // tab; the meta JSON never contains raw tabs or newlines (json.Marshal
 // escapes them), so TAB-splitting is unambiguous.
 const psMetaFormat = "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}"
+
+// psLsFormat adds the box label to psMetaFormat for both listing commands.
+// The extra interior column cannot be eaten by podman.Query's TrimSpace.
+const psLsFormat = "{{.Names}}\t{{.Label \"box\"}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}"
 
 // psRows splits TAB-separated podman ps output into rows of exactly fields
 // columns, skipping malformed lines. The format string's literal tabs
@@ -343,74 +350,150 @@ func psRows(out string, fields int) [][]string {
 	return rows
 }
 
-// lsMetas parses one podman container ls call in psMetaFormat into the
-// container names in output order and their decodable metas. Containers
-// without usable meta are absent from the map but keep their name.
-func lsMetas(out string) (names []string, metas map[string]meta.Meta) {
-	metas = map[string]meta.Meta{}
-	for _, row := range psRows(out, 3) {
-		names = append(names, row[0])
-		if m, err := meta.Decode(row[1]); err == nil {
-			metas[row[0]] = m
-		}
-	}
-	return names, metas
+// lsRow is the documented data available to ls --format templates. Metadata
+// fields are zero when a container has no usable bsb.meta label.
+type lsRow struct {
+	Box      string       `json:"box"`
+	Name     string       `json:"name"`
+	Status   string       `json:"status"`
+	Project  string       `json:"project,omitempty"`
+	Mounts   []meta.Mount `json:"mounts,omitempty"`
+	Packages []string     `json:"packages,omitempty"`
+	Revision string       `json:"revision,omitempty"`
+	hasMeta  bool
 }
 
-// renderLs writes one block per container: the ID, then the meta payload
-// (project, mounts with modes, packages). Containers without usable meta
-// get a note instead of failing the whole listing.
-func renderLs(out io.Writer, names []string, metas map[string]meta.Meta) {
-	for i, name := range names {
+// parseLsRows parses one podman container ls call in psLsFormat, preserving
+// output order and containers whose metadata is missing or malformed.
+func parseLsRows(out string) []lsRow {
+	var rows []lsRow
+	for _, fields := range psRows(out, 4) {
+		row := lsRow{Box: fields[1], Name: fields[0], Status: fields[3]}
+		if m, err := meta.Decode(fields[2]); err == nil {
+			row.Project = m.Project
+			row.Mounts = m.Mounts
+			row.Packages = m.Packages
+			row.Revision = m.Revision
+			row.hasMeta = true
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// renderLs writes the default per-box human output: one block per container
+// with its name and metadata. Containers without usable meta get a note
+// instead of failing the whole listing.
+func renderLs(out io.Writer, rows []lsRow) {
+	for i, row := range rows {
 		if i > 0 {
 			fmt.Fprintln(out)
 		}
-		fmt.Fprintln(out, name)
-		m, ok := metas[name]
-		if !ok {
+		fmt.Fprintln(out, row.Name)
+		if !row.hasMeta {
 			fmt.Fprintln(out, "  (no usable meta label)")
 			continue
 		}
-		fmt.Fprintf(out, "  project: %s\n", m.Project)
+		fmt.Fprintf(out, "  project: %s\n", row.Project)
 		fmt.Fprintln(out, "  mounts:")
-		for _, mnt := range m.Mounts {
+		for _, mnt := range row.Mounts {
 			fmt.Fprintf(out, "    %s (%s)\n", mnt.Src, mnt.Mode)
 		}
-		if len(m.Packages) > 0 {
-			fmt.Fprintf(out, "  packages: %s\n", strings.Join(m.Packages, ", "))
+		if len(row.Packages) > 0 {
+			fmt.Fprintf(out, "  packages: %s\n", strings.Join(row.Packages, ", "))
 		}
 	}
 }
 
-// runLs lists the box's started containers with their meta: ID, project,
-// mounts with modes and packages from the bsb.meta label, all from one
-// podman call.
-func runLs(prog, box string, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	raw, err := r.query(podman.ListArgs("box="+box, psMetaFormat)...)
+// templateJSON exposes JSON encoding to ls --format templates. Executing it
+// once per row produces JSON Lines rather than one enclosing JSON array.
+func templateJSON(v any) (string, error) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return "", fmt.Errorf("encode JSON: %w", err)
 	}
-	names, metas := lsMetas(raw)
-	renderLs(out, names, metas)
-	return 0
+	return string(data), nil
 }
 
-// runLsAll lists every bsb-managed container as "box container" lines, the
-// box taken from each container's box label.
-func runLsAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
+// parseLsFormat parses a user-supplied Go template. An empty format selects
+// the command's default human output.
+func parseLsFormat(format string) (*template.Template, error) {
+	if format == "" {
+		return nil, nil
+	}
+	tmpl, err := template.New("ls").Funcs(template.FuncMap{"json": templateJSON}).Parse(format)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --format template: %w", err)
+	}
+	return tmpl, nil
+}
+
+// renderLsFormat executes tmpl once per row. It terminates each result with a
+// newline unless the template already supplied one.
+func renderLsFormat(out io.Writer, tmpl *template.Template, rows []lsRow) error {
+	for _, row := range rows {
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, row); err != nil {
+			return fmt.Errorf("execute --format for container %s: %w", row.Name, err)
+		}
+		text := buf.String()
+		fmt.Fprint(out, text)
+		if !strings.HasSuffix(text, "\n") {
+			fmt.Fprintln(out)
+		}
+	}
+	return nil
+}
+
+// runLs lists the box's started containers with their meta, all from one
+// podman call. Format errors are usage errors; podman failures keep their
+// existing runtime exit behavior.
+func runLs(prog, box string, dryRun dryRunMode, verbose bool, format string, out io.Writer) error {
+	tmpl, err := parseLsFormat(format)
+	if err != nil {
+		return usageError{err}
+	}
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	lines, err := r.query(podman.ListArgs(podman.AppLabel, `{{.Label "box"}} {{.Names}}`)...)
+	raw, err := r.query(podman.ListArgs("box="+box, psLsFormat)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return exitCodeErr(1)
 	}
-	fmt.Fprint(out, lines)
-	if lines != "" {
-		fmt.Fprintln(out)
+	rows := parseLsRows(raw)
+	if tmpl == nil {
+		renderLs(out, rows)
+		return nil
 	}
-	return 0
+	if err := renderLsFormat(out, tmpl, rows); err != nil {
+		return usageError{err}
+	}
+	return nil
+}
+
+// runLsAll lists every bsb-managed container. Its default output remains
+// compact "box container" lines; --format exposes the same rows as runLs.
+func runLsAll(prog string, dryRun dryRunMode, verbose bool, format string, out io.Writer) error {
+	tmpl, err := parseLsFormat(format)
+	if err != nil {
+		return usageError{err}
+	}
+	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+		return exitCodeErr(1)
+	}
+	rows := parseLsRows(raw)
+	if tmpl == nil {
+		for _, row := range rows {
+			fmt.Fprintf(out, "%s %s\n", row.Box, row.Name)
+		}
+		return nil
+	}
+	if err := renderLsFormat(out, tmpl, rows); err != nil {
+		return usageError{err}
+	}
+	return nil
 }
 
 // runEnter opens the default shell in the running container resolved from the

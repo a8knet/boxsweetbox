@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -541,59 +542,71 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	}
 }
 
-func TestLsMetas(t *testing.T) {
+func TestParseLsRows(t *testing.T) {
 	metaJSON, err := meta.Encode(meta.Meta{
-		Version: meta.Version,
-		Project: "/home/u/proj",
-		Mounts:  []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+		Version:  meta.Version,
+		Project:  "/home/u/proj",
+		Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+		Packages: []string{"curl", "jq"},
+		Revision: "abc123",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// one decodable meta, one container without the label, one malformed
-	// line; names keep the output order
-	out := "bsb-vibe-proj-a1b2c3d4\t" + metaJSON + "\tUp 2 hours\n" +
-		"bsb-vibe-old-c0ffee00\t<no value>\tExited (0) 3 days ago\n" +
+	// One decodable meta, one container without the label, and one malformed
+	// line. Valid rows keep their output order.
+	out := "bsb-vibe-proj-a1b2c3d4\tvibe\t" + metaJSON + "\tUp 2 hours\n" +
+		"bsb-opencode-old-c0ffee00\topencode\t<no value>\tExited (0) 3 days ago\n" +
 		"garbage line without tabs\n"
-	names, metas := lsMetas(out)
-	if want := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-old-c0ffee00"}; !slices.Equal(names, want) {
-		t.Errorf("names = %v, want %v", names, want)
+	want := []lsRow{
+		{
+			Box:      "vibe",
+			Name:     "bsb-vibe-proj-a1b2c3d4",
+			Status:   "Up 2 hours",
+			Project:  "/home/u/proj",
+			Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+			Packages: []string{"curl", "jq"},
+			Revision: "abc123",
+			hasMeta:  true,
+		},
+		{
+			Box:    "opencode",
+			Name:   "bsb-opencode-old-c0ffee00",
+			Status: "Exited (0) 3 days ago",
+		},
 	}
-	if len(metas) != 1 {
-		t.Fatalf("metas has %d entries, want 1: %v", len(metas), metas)
-	}
-	if m := metas["bsb-vibe-proj-a1b2c3d4"]; m.Project != "/home/u/proj" {
-		t.Errorf("meta = %+v", m)
+	if rows := parseLsRows(out); !reflect.DeepEqual(rows, want) {
+		t.Errorf("parseLsRows() =\n%+v\nwant\n%+v", rows, want)
 	}
 
-	// an empty label value still yields the name: the literal tabs are
-	// interior (status last), so TrimSpace in podman.Query cannot eat them
-	names, metas = lsMetas("bsb-vibe-empty-deadbeef\t\tCreated\n")
-	if len(names) != 1 || len(metas) != 0 {
-		t.Errorf("empty label: names=%v metas=%v, want the name kept and no meta", names, metas)
+	// An empty label value still yields the row: the literal tabs are
+	// interior (status last), so TrimSpace in podman.Query cannot eat them.
+	want = []lsRow{{Box: "vibe", Name: "bsb-vibe-empty-deadbeef", Status: "Created"}}
+	if rows := parseLsRows("bsb-vibe-empty-deadbeef\tvibe\t\tCreated\n"); !reflect.DeepEqual(rows, want) {
+		t.Errorf("empty label: rows=%+v, want %+v", rows, want)
 	}
 
-	// empty output lists nothing
-	if names, metas := lsMetas(""); len(names) != 0 || len(metas) != 0 {
-		t.Errorf("empty output: names=%v metas=%v", names, metas)
+	if rows := parseLsRows(""); len(rows) != 0 {
+		t.Errorf("empty output: rows=%+v, want none", rows)
 	}
 }
 
 func TestRenderLs(t *testing.T) {
-	names := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-old-c0ffee00"}
-	metas := map[string]meta.Meta{
-		"bsb-vibe-proj-a1b2c3d4": {
-			Version: meta.Version,
+	rows := []lsRow{
+		{
+			Name:    "bsb-vibe-proj-a1b2c3d4",
 			Project: "/home/u/proj",
 			Mounts: []meta.Mount{
 				{Src: "/home/u/proj", Mode: "rw"},
 				{Src: "/home/u/shared", Mode: "ro"},
 			},
 			Packages: []string{"curl", "jq"},
+			hasMeta:  true,
 		},
+		{Name: "bsb-vibe-old-c0ffee00"},
 	}
 	var buf bytes.Buffer
-	renderLs(&buf, names, metas)
+	renderLs(&buf, rows)
 	want := `bsb-vibe-proj-a1b2c3d4
   project: /home/u/proj
   mounts:
@@ -608,13 +621,102 @@ bsb-vibe-old-c0ffee00
 		t.Errorf("renderLs =\n%q\nwant\n%q", buf.String(), want)
 	}
 
-	// no packages line when the list is empty
+	// No packages line when the list is empty.
 	buf.Reset()
-	renderLs(&buf, names[:1], map[string]meta.Meta{
-		names[0]: {Version: meta.Version, Project: "/p", Mounts: []meta.Mount{{Src: "/p", Mode: "rw"}}},
-	})
+	renderLs(&buf, []lsRow{{
+		Name: "bsb-vibe-proj-a1b2c3d4", Project: "/p",
+		Mounts: []meta.Mount{{Src: "/p", Mode: "rw"}}, hasMeta: true,
+	}})
 	if strings.Contains(buf.String(), "packages") {
 		t.Errorf("renderLs printed a packages line for an empty list:\n%s", buf.String())
+	}
+}
+
+func TestParseLsFormat(t *testing.T) {
+	cases := []struct {
+		name         string
+		format       string
+		wantTemplate bool
+		wantErr      bool
+	}{
+		{name: "empty selects default output"},
+		{name: "valid", format: "{{.Name}}", wantTemplate: true},
+		{name: "json helper", format: "{{json .}}", wantTemplate: true},
+		{name: "invalid", format: "{{", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := parseLsFormat(tc.format)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "invalid --format") {
+					t.Fatalf("parseLsFormat() error = %v, want invalid --format error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tmpl != nil; got != tc.wantTemplate {
+				t.Errorf("template presence = %v, want %v", got, tc.wantTemplate)
+			}
+		})
+	}
+}
+
+func TestRenderLsFormat(t *testing.T) {
+	rows := []lsRow{
+		{
+			Box: "vibe", Name: "one", Status: "Up", Project: "/p",
+			Mounts:   []meta.Mount{{Src: "/p", Mode: "rw"}, {Src: "/shared", Mode: "ro"}},
+			Packages: []string{"curl", "jq"}, Revision: "abc123", hasMeta: true,
+		},
+		{Box: "opencode", Name: "two", Status: "Exited"},
+	}
+	cases := []struct {
+		name    string
+		format  string
+		want    string
+		wantErr string
+	}{
+		{name: "quiet names", format: "{{.Name}}", want: "one\ntwo\n"},
+		{name: "metadata fields", format: "{{.Box}}={{.Project}}", want: "vibe=/p\nopencode=\n"},
+		{
+			name:   "mount range",
+			format: "{{range .Mounts}}{{.Src}} ({{.Mode}});{{end}}",
+			want:   "/p (rw);/shared (ro);\n\n",
+		},
+		{
+			name:   "json lines",
+			format: "{{json .}}",
+			want: "{\"box\":\"vibe\",\"name\":\"one\",\"status\":\"Up\",\"project\":\"/p\"," +
+				"\"mounts\":[{\"src\":\"/p\",\"mode\":\"rw\"},{\"src\":\"/shared\",\"mode\":\"ro\"}]," +
+				"\"packages\":[\"curl\",\"jq\"],\"revision\":\"abc123\"}\n" +
+				"{\"box\":\"opencode\",\"name\":\"two\",\"status\":\"Exited\"}\n",
+		},
+		{name: "existing trailing newline", format: "{{.Name}}{{\"\\n\"}}", want: "one\ntwo\n"},
+		{name: "unknown field", format: "{{.Missing}}", wantErr: "Missing"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := parseLsFormat(tc.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			err = renderLsFormat(&buf, tmpl, rows)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("renderLsFormat() error = %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if buf.String() != tc.want {
+				t.Errorf("renderLsFormat() =\n%q\nwant\n%q", buf.String(), tc.want)
+			}
+		})
 	}
 }
 

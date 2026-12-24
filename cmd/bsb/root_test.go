@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"bsb/internal/meta"
 	"bsb/internal/spec"
 )
 
@@ -205,6 +206,20 @@ func TestHelp(t *testing.T) {
 	}
 	assertLineWidth(t, out, 100)
 
+	for _, args := range [][]string{{box, "ls", "--help"}, {"all", "ls", "--help"}} {
+		out, err = execRoot(t, args...)
+		if err != nil {
+			t.Fatalf("bsb %v: %v", args, err)
+		}
+		normalized = strings.Join(strings.Fields(out), " ")
+		for _, want := range []string{"--format", ".Box", ".Mounts", "{{json .}}", "JSON Lines"} {
+			if !strings.Contains(normalized, want) {
+				t.Errorf("bsb %v help missing %q:\n%s", args, want, out)
+			}
+		}
+		assertLineWidth(t, out, 100)
+	}
+
 	// up help carries the most flags and the longest Long text
 	out, err = execRoot(t, box, "up", "--help")
 	if err != nil {
@@ -274,6 +289,106 @@ func TestShowSpec(t *testing.T) {
 	}
 	if out != string(want) {
 		t.Errorf("show-spec output differs from the embedded spec of %s", box)
+	}
+}
+
+func TestLsFormatCommands(t *testing.T) {
+	box := testBox(t)
+	name := "bsb-" + box + "-proj-a1b2c3d4"
+	metaJSON, err := meta.Encode(meta.Meta{
+		Version:  meta.Version,
+		Project:  "/home/u/proj",
+		Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
+		Packages: []string{"curl", "jq"},
+		Revision: "abc123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneRow := name + "\t" + box + "\t" + metaJSON + "\tUp 2 hours"
+	twoRows := oneRow + "\nbsb-other-old-c0ffee00\tother\t<no value>\tExited (0) 3 days ago"
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$BSB_TEST_LOG"
+if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROWS"
+  exit 0
+fi
+exit 99
+`
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BSB_TEST_LOG", log)
+
+	cases := []struct {
+		name      string
+		rows      string
+		args      []string
+		want      string
+		wantCode  int
+		wantErr   string
+		wantQuery bool
+	}{
+		{
+			name: "box default unchanged", rows: oneRow, args: []string{box, "ls"},
+			want:      name + "\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
+			wantQuery: true,
+		},
+		{
+			name: "box quiet names", rows: oneRow, args: []string{box, "ls", "--format", "{{.Name}}"},
+			want: name + "\n", wantQuery: true,
+		},
+		{
+			name: "all default unchanged", rows: twoRows, args: []string{"all", "ls"},
+			want: box + " " + name + "\nother bsb-other-old-c0ffee00\n", wantQuery: true,
+		},
+		{
+			name: "all custom fields", rows: twoRows,
+			args:      []string{"all", "ls", "--format", "{{.Box}} {{.Name}} {{.Status}}"},
+			want:      box + " " + name + " Up 2 hours\nother bsb-other-old-c0ffee00 Exited (0) 3 days ago\n",
+			wantQuery: true,
+		},
+		{
+			name: "invalid template", rows: oneRow, args: []string{box, "ls", "--format", "{{"},
+			wantCode: 2, wantErr: "invalid --format",
+		},
+		{
+			name: "unknown field", rows: oneRow, args: []string{"all", "ls", "--format", "{{.Missing}}"},
+			wantCode: 2, wantErr: "Missing", wantQuery: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FAKE_LS_ROWS", tc.rows)
+			if err := os.WriteFile(log, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, err := execRoot(t, tc.args...)
+			if got := exitCode(err); got != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d (err %v); output:\n%s", got, tc.wantCode, err, out)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+				}
+			} else if out != tc.want {
+				t.Errorf("output =\n%q\nwant\n%q", out, tc.want)
+			}
+			data, readErr := os.ReadFile(log)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.wantQuery && !strings.Contains(string(data), psLsFormat) {
+				t.Errorf("podman calls do not use the shared listing format:\n%s", data)
+			}
+			if !tc.wantQuery && len(data) != 0 {
+				t.Errorf("invalid template ran podman:\n%s", data)
+			}
+		})
 	}
 }
 
@@ -361,15 +476,22 @@ func TestFlagScoping(t *testing.T) {
 	}
 
 	lsCmd := findSub(t, boxCmd, "ls")
+	if lsCmd.Flags().Lookup("format") == nil {
+		t.Error("ls missing flag --format")
+	}
 	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
 		if lsCmd.Flags().Lookup(flag) != nil {
 			t.Errorf("ls unexpectedly has flag --%s", flag)
 		}
 	}
 
-	allDownCmd := findSub(t, findSub(t, root, "all"), "down")
+	allCmd := findSub(t, root, "all")
+	allDownCmd := findSub(t, allCmd, "down")
 	if allDownCmd.Flags().Lookup("yes") == nil {
 		t.Error("all down missing flag --yes")
+	}
+	if allLsCmd := findSub(t, allCmd, "ls"); allLsCmd.Flags().Lookup("format") == nil {
+		t.Error("all ls missing flag --format")
 	}
 }
 
