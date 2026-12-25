@@ -1,0 +1,10 @@
+[general]
+# Bodies are optional and have no minimum length.
+ignore=body-is-missing,body-min-length
+contrib=contrib-title-conventional-commits
+
+[title-max-length]
+line-length=72
+
+[body-max-line-length]
+line-length=72

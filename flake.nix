@@ -24,6 +24,7 @@
 
           packages = with pkgs; [
             git
+            gitlint
             go
             gopls
             nixfmt
