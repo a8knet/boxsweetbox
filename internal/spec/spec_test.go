@@ -13,6 +13,10 @@ func TestLoadEmbeddedExample(t *testing.T) {
 	if s.AppName == "" || s.Image == "" {
 		t.Fatalf("incomplete embedded spec: %+v", s)
 	}
+	const wantShell = "/nix/store/00000000000000000000000000000000-bash-interactive/bin/bash"
+	if s.Shell != wantShell {
+		t.Errorf("Shell = %q, want %q", s.Shell, wantShell)
+	}
 }
 
 func TestBoxesListsEmbeddedSpecs(t *testing.T) {

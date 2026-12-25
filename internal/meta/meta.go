@@ -1,7 +1,7 @@
 // Package meta is the bsb container metadata that travels inside the
 // bsb.meta podman label as a single JSON document: the working project
-// dir, the user-passed mounts with their modes, the --package attrs, and the
-// revision digest.
+// dir, user-passed mounts, package attrs, interactive shell, and revision
+// digest.
 // The flat labels (app=bsb, box=<name>) stay separate: podman label
 // filters cannot see inside JSON, so filtering keeps working on them.
 package meta
@@ -33,6 +33,7 @@ type Meta struct {
 	Mounts   []Mount  `json:"mounts"`
 	Packages []string `json:"packages,omitempty"`
 	Revision string   `json:"revision,omitempty"`
+	Shell    string   `json:"shell,omitempty"`
 }
 
 // Encode serializes m as the compact single-line label value.

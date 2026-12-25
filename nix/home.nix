@@ -35,19 +35,23 @@ let
     beads = homeDirectory: [ "${homeDirectory}/.config/bd" ];
   };
 
+  shellPackageFor = box: if box.shell == null then config.bsb.shell else box.shell;
+
+  packagesFor =
+    box: lib.unique (config.bsb.defaultPackages ++ box.packages ++ [ (shellPackageFor box) ]);
+
   # config/state dirs bind-mounted read-write when the program is in the
-  # box's tool set (defaultPackages ++ packages). Matching is by the pname
-  # of the reference package, not by identity or attr name: pkgs.bash's
+  # box's tool set, including the selected shell package. Matching is by the
+  # pname of the reference package, not by identity or attr name: pkgs.bash's
   # pname is "bash-interactive" (attr name would never match), and pinned
   # revs from other nixpkgs instances share the pname but not the
   # derivation (identity would never match them).
   implicitBinds =
     homeDirectory: box:
     lib.concatMap (prog: programBinds.${prog} homeDirectory) (
-      lib.filter (
-        prog:
-        lib.any (p: (p.pname or "") == pkgs.${prog}.pname) (config.bsb.defaultPackages ++ box.packages)
-      ) (lib.attrNames programBinds)
+      lib.filter (prog: lib.any (p: (p.pname or "") == pkgs.${prog}.pname) (packagesFor box)) (
+        lib.attrNames programBinds
+      )
     );
 
   sharedEnvs = [
@@ -76,7 +80,7 @@ let
 
       sandboxTools = pkgs.buildEnv {
         name = "bsb-${name}-tools";
-        paths = config.bsb.defaultPackages ++ box.packages;
+        paths = packagesFor box;
       };
 
       sandboxImage = pkgs.dockerTools.streamLayeredImage {
@@ -151,6 +155,7 @@ let
         "--pids-limit=4096"
       ];
       promptSuffix = "[${name}] ";
+      shell = lib.getExe (shellPackageFor box);
     };
 
   boxType = lib.types.submodule (
@@ -164,6 +169,11 @@ let
           type = lib.types.listOf lib.types.package;
           default = [ ];
           description = "Extra nixpkgs packages added to the box's sandbox PATH, e.g. beads.";
+        };
+        shell = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          default = null;
+          description = "Package providing the interactive shell; null inherits bsb.shell. The package is added to the box tools automatically.";
         };
         envPrefixes = lib.mkOption {
           type = lib.types.listOf lib.types.str;
@@ -245,6 +255,11 @@ in
       # the `users` group is 100 on NixOS
       default = 100;
       description = "GID baked into the box image's nss entry.";
+    };
+    shell = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.bash;
+      description = "Default package providing the interactive shell for all boxes; overridden by bsb.boxes.<name>.shell and added to their tools automatically.";
     };
     defaultPackages = lib.mkOption {
       type = lib.types.listOf lib.types.package;

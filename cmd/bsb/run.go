@@ -15,6 +15,7 @@ import (
 	"text/template"
 	"time"
 
+	"bsb/internal/entrypoint"
 	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/nix"
@@ -595,8 +596,9 @@ func runLsAll(r *runner, format string) error {
 	return nil
 }
 
-// runEnter opens the default shell in the globally resolved running container;
-// the working dir comes from the container's bsb.meta label, written at up.
+// runEnter opens the recorded shell in the globally resolved running container;
+// the working dir and shell come from the container's bsb.meta label. An empty
+// recorded shell selects DefaultShell.
 func runEnter(r *runner, prog, ref string) error {
 	target, err := r.resolveRunningContainer(ref)
 	if err != nil {
@@ -617,7 +619,11 @@ func runEnter(r *runner, prog, ref string) error {
 	if err != nil {
 		return fmt.Errorf("locate executable: %w", err)
 	}
-	return r.run(podman.EnterArgs(target.Name, m.Project, r.outIsTerminal(), self)...)
+	shell := m.Shell
+	if shell == "" {
+		shell = entrypoint.DefaultShell
+	}
+	return r.run(podman.EnterArgs(target.Name, m.Project, r.outIsTerminal(), self, shell)...)
 }
 
 // runExec runs an arbitrary command in the globally resolved running container.
@@ -762,6 +768,7 @@ func runUp(
 		Project:  project,
 		Mounts:   metaMounts,
 		Packages: packages,
+		Shell:    s.Shell,
 	}
 	revisionMeta := desiredMeta
 	revisionMeta.Mounts = revisionMetaMounts

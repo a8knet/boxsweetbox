@@ -17,6 +17,7 @@ func TestEncodeDecodeRoundtrip(t *testing.T) {
 		},
 		Packages: []string{"curl", "jq"},
 		Revision: strings.Repeat("a", 64),
+		Shell:    "bash",
 	}
 	s, err := Encode(m)
 	if err != nil {
@@ -31,11 +32,21 @@ func TestEncodeDecodeRoundtrip(t *testing.T) {
 	}
 	if got.Version != m.Version || got.Project != m.Project ||
 		len(got.Mounts) != 2 || got.Mounts[0] != m.Mounts[0] || got.Mounts[1] != m.Mounts[1] ||
-		len(got.Packages) != 2 || got.Packages[0] != "curl" {
+		len(got.Packages) != 2 || got.Packages[0] != "curl" || got.Shell != m.Shell {
 		t.Errorf("roundtrip = %+v, want %+v", got, m)
 	}
 	if got.Revision != m.Revision {
 		t.Errorf("roundtrip revision = %q, want %q", got.Revision, m.Revision)
+	}
+}
+
+func TestDecodeLegacyWithoutShell(t *testing.T) {
+	m, err := Decode(`{"v":1,"project":"/x","mounts":[]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Shell != "" {
+		t.Errorf("Shell = %q, want empty for legacy metadata", m.Shell)
 	}
 }
 

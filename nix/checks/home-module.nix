@@ -56,8 +56,8 @@ let
     bsb.boxes.test-box = {
       packages = [
         pkgs.hello
-        pkgs.fish
       ];
+      shell = pkgs.fish;
       envPrefixes = [ "BSB_*" ];
       envFile = "/run/secrets/box-env";
     };
@@ -79,6 +79,14 @@ let
       }).config.assertions;
   spec = ok.config.bsb.boxes.test-box.spec;
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
+  globalShellBoxes =
+    (evalWith {
+      bsb.shell = pkgs.zsh;
+      bsb.boxes.inherit-shell = { };
+      bsb.boxes.override-shell = {
+        shell = pkgs.fish;
+      };
+    }).config.bsb.boxes;
   hasFishBind = lib.any (b: lib.hasSuffix "/.config/fish" b);
   hasBashBind = lib.any (b: lib.hasSuffix "/.bashrc" b);
   customUid = (evalWith { bsb.uid = 1001; }).config.bsb.uid;
@@ -118,6 +126,10 @@ let
     commandNamesAccepted = commandNameAssertions;
     specAppName = spec.appName;
     specPrompt = spec.promptSuffix;
+    specShell = spec.shell;
+    plainSpecShell = plainSpec.shell;
+    globalShellInherited = globalShellBoxes.inherit-shell.spec.shell;
+    globalShellOverridden = globalShellBoxes.override-shell.spec.shell;
     specHasNoLabel = !(spec ? label);
     specEnvPrefixes = spec.envPrefixes;
     specEnvFile = spec.envFile;
@@ -152,6 +164,10 @@ let
     commandNamesAccepted = true;
     specAppName = "test-box";
     specPrompt = "[test-box] ";
+    specShell = lib.getExe pkgs.fish;
+    plainSpecShell = lib.getExe pkgs.bash;
+    globalShellInherited = lib.getExe pkgs.zsh;
+    globalShellOverridden = lib.getExe pkgs.fish;
     specHasNoLabel = true;
     specEnvPrefixes = [ "BSB_*" ];
     specEnvFile = "/run/secrets/box-env";
@@ -173,6 +189,10 @@ let
 in
 if mismatches == { } then
   pkgs.runCommand "bsb-home-module-smoke" { } ''
+    test -x '${spec.sandboxPath}/fish'
+    test -x '${plainSpec.sandboxPath}/bash'
+    test -x '${globalShellBoxes.inherit-shell.spec.sandboxPath}/zsh'
+    test -x '${globalShellBoxes.override-shell.spec.sandboxPath}/fish'
     echo '${builtins.toJSON results}' > "$out"
   ''
 else

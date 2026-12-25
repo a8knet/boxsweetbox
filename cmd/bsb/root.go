@@ -145,15 +145,22 @@ func newRootCmd() *cobra.Command {
 // podman exec with the launcher marker.
 func newEntrypointCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:    entrypoint.Command,
+		Use:    entrypoint.Command + " [shell]",
 		Short:  "Run the internal interactive-shell entrypoint",
 		Hidden: true,
-		Args:   usageArgs(cobra.NoArgs),
+		Args:   usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rejectNoopOutputFlags(cmd); err != nil {
 				return err
 			}
-			return entrypoint.Run()
+			shell := ""
+			if len(args) == 1 {
+				shell = strings.TrimSpace(args[0])
+				if shell == "" {
+					return usageError{errors.New("entrypoint shell must not be empty")}
+				}
+			}
+			return entrypoint.Run(shell)
 		},
 	}
 }
@@ -341,8 +348,9 @@ func newEnterCmd(opts *cliOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "enter <ref>",
 		Short: "Open an interactive shell",
-		Long: "Open the default interactive shell (fish) in the running container resolved from the given ref; " +
-			"fails if it is not running. " + containerRefHelp + " " +
+		Long: "Open the interactive shell recorded in the container metadata (" + entrypoint.DefaultShell + " by default). " +
+			"The executable must be available inside the container. " +
+			"Fails if the container is not running. " + containerRefHelp + " " +
 			"The working dir comes from the container's meta label.",
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveNoFileComp),

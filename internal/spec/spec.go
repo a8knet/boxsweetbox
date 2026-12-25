@@ -28,6 +28,7 @@ type Spec struct {
 	EnvFile        string   `json:"envFile"`
 	ContainerFlags []string `json:"containerFlags"`
 	PromptSuffix   string   `json:"promptSuffix"`
+	Shell          string   `json:"shell,omitempty"`
 }
 
 // Load reads the embedded spec of one box. The box name selects the file

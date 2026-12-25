@@ -44,5 +44,6 @@
     "no-new-privileges",
     "--pids-limit=4096"
   ],
-  "promptSuffix": "[example] "
+  "promptSuffix": "[example] ",
+  "shell": "/nix/store/00000000000000000000000000000000-bash-interactive/bin/bash"
 }

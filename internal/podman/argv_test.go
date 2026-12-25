@@ -76,14 +76,14 @@ func TestRunArgsGolden(t *testing.T) {
 }
 
 func TestEnterArgsGolden(t *testing.T) {
-	got := EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb")
+	got := EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", true, "/nix/store/abc-bsb/bin/bsb", "bash")
 	want := []string{"exec", "-i", "-t", "-e", "BSB_ENTRYPOINT=1", "-w", "/home/u/proj", "bsb-example-myproj-1de05146",
-		"/nix/store/abc-bsb/bin/bsb", "entrypoint"}
+		"/nix/store/abc-bsb/bin/bsb", "entrypoint", "--", "bash"}
 	if !slices.Equal(got, want) {
 		t.Errorf("EnterArgs(tty) = %q, want %q", got, want)
 	}
-	got = EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self")
-	want = []string{"exec", "-i", "-e", "BSB_ENTRYPOINT=1", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "entrypoint"}
+	got = EnterArgs("bsb-example-myproj-1de05146", "/home/u/proj", false, "/self", "/nix/store/abc-zsh/bin/zsh")
+	want = []string{"exec", "-i", "-e", "BSB_ENTRYPOINT=1", "-w", "/home/u/proj", "bsb-example-myproj-1de05146", "/self", "entrypoint", "--", "/nix/store/abc-zsh/bin/zsh"}
 	if !slices.Equal(got, want) {
 		t.Errorf("EnterArgs(no tty) = %q, want %q", got, want)
 	}

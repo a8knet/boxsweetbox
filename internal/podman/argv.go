@@ -99,17 +99,17 @@ func RunArgs(s spec.Spec, box, name, project string, envs, mounts []string, uid,
 	return append(args, "-w", project, s.Image, s.Sleep, "infinity")
 }
 
-// EnterArgs opens the default shell in the running sandbox. The binary
+// EnterArgs opens the selected shell in the running sandbox. The binary
 // re-executes itself with the entrypoint subcommand inside the container
 // through the /nix bind and receives the cooperative launcher marker.
 // A tty is only added when stdout is one, so non-interactive runs stay pipeable.
-func EnterArgs(name, project string, tty bool, self string) []string {
+func EnterArgs(name, project string, tty bool, self, shell string) []string {
 	args := []string{"exec", "-i"}
 	if tty {
 		args = append(args, "-t")
 	}
 	args = append(args, "-e", entrypoint.EnvName+"="+entrypoint.EnvValue)
-	return append(args, "-w", project, name, self, entrypoint.Command)
+	return append(args, "-w", project, name, self, entrypoint.Command, "--", shell)
 }
 
 // ExecArgs runs an arbitrary command in the running container. Input and TTY

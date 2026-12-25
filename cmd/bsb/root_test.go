@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -218,6 +219,19 @@ func TestEntrypointCommand(t *testing.T) {
 	}
 }
 
+func TestEntrypointForwardsShell(t *testing.T) {
+	isolateEntrypointEnv(t, "1")
+	oldUmask := syscall.Umask(0o077)
+	defer syscall.Umask(oldUmask)
+	_, err := execRoot(t, "entrypoint", "--", " missing-custom ")
+	if got := exitCode(err); got != 1 {
+		t.Fatalf("entrypoint exit code = %d, want 1 (err %v)", got, err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "missing-custom") {
+		t.Errorf("entrypoint error = %v, want the forwarded shell name", err)
+	}
+}
+
 func TestNoopOutputFlagScope(t *testing.T) {
 	box := testBox(t)
 	runtimeDir := isolateEntrypointEnv(t, "1")
@@ -301,7 +315,10 @@ func TestUsageErrors(t *testing.T) {
 		{"boxes unknown box", []string{"boxes", "bogus"}},
 		{"unknown flag", []string{"ls", "--bogus"}},
 		{"old inner flag is removed", []string{"--inner"}},
-		{"entrypoint takes no args", []string{"entrypoint", "extra"}},
+		{"entrypoint takes at most one shell", []string{"entrypoint", "bash", "extra"}},
+		{"entrypoint rejects empty shell", []string{"entrypoint", "--", ""}},
+		{"enter no longer takes shell", []string{"enter", "someref", "--shell", "zsh"}},
+		{"entrypoint rejects whitespace shell", []string{"entrypoint", "--", "   "}},
 		{"flag not scoped to exec", []string{"exec", "--package", "x"}},
 		{"devshell not scoped to enter", []string{"enter", "someref", "--devshell", "/a"}},
 		{"flag not scoped to ls", []string{"ls", "--ro-bind", "/a"}},
@@ -369,10 +386,13 @@ func TestHelp(t *testing.T) {
 		t.Fatalf("bsb enter --help: %v", err)
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"enter <ref>", "default interactive shell (fish)", "across all bsb boxes"} {
+	for _, want := range []string{"enter <ref>", "bash by default", "available inside the container", "across all bsb boxes"} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("enter help missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(normalized, "--shell") {
+		t.Errorf("enter help still mentions --shell:\n%s", out)
 	}
 	assertLineWidth(t, out, 100)
 

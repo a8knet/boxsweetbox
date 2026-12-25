@@ -13,6 +13,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"bsb/internal/entrypoint"
 	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/nix"
@@ -613,6 +614,60 @@ func TestRunEnterUsesInjectedOutputTTY(t *testing.T) {
 			assertErrorResult(t, err, errOut.String(), errorResult{})
 			if got := slices.Contains(gotArgs, "-t"); got != tc.wantTTY {
 				t.Errorf("enter args contain -t = %v, want %v: %q", got, tc.wantTTY, gotArgs)
+			}
+		})
+	}
+}
+
+func TestRunEnterShellSelection(t *testing.T) {
+	const name = "bsb-vibe-proj-1de05146"
+	cases := []struct {
+		name     string
+		recorded string
+		want     string
+	}{
+		{name: "recorded shell", recorded: "fish", want: "fish"},
+		{name: "absolute shell path", recorded: "/nix/store/abc-zsh/bin/zsh", want: "/nix/store/abc-zsh/bin/zsh"},
+		{name: "legacy metadata uses bash", want: entrypoint.DefaultShell},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metaJSON, err := meta.Encode(meta.Meta{
+				Version: meta.Version,
+				Project: "/home/u/proj",
+				Shell:   tc.recorded,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotArgs []string
+			r := &runner{
+				out:    &bytes.Buffer{},
+				errOut: &bytes.Buffer{},
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
+						return name + "\tvibe\t<no value>\tUp\n", nil
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+							return metaJSON, nil
+						}
+						return "true", nil
+					}
+					t.Fatalf("unexpected query: %v", args)
+					return "", nil
+				},
+				loadBoxFn: func(string) error { return nil },
+				runExitFn: func(args ...string) int {
+					gotArgs = slices.Clone(args)
+					return 0
+				},
+			}
+			if err := runEnter(r, prog, "1de05146"); err != nil {
+				t.Fatal(err)
+			}
+			if len(gotArgs) < 2 || gotArgs[len(gotArgs)-2] != "--" || gotArgs[len(gotArgs)-1] != tc.want {
+				t.Errorf("enter args = %q, want trailing -- %q", gotArgs, tc.want)
 			}
 		})
 	}
@@ -1301,6 +1356,44 @@ func runUpForRevisionTest(t *testing.T, s spec.Spec, project string, unsafeBinds
 		t.Fatalf("runUp() error = %v; diagnostics:\n%s", err, errOut.String())
 	}
 	return configuration, out.String()
+}
+
+func TestRunUpRecordsShell(t *testing.T) {
+	project := t.TempDir()
+	configuration, out := runUpForRevisionTest(t, spec.Spec{
+		Image: "localhost/test:latest",
+		Shell: "fish",
+	}, project, nil)
+	if configuration.Meta.Shell != "fish" {
+		t.Errorf("metadata shell = %q, want fish", configuration.Meta.Shell)
+	}
+	if !strings.Contains(out, `"shell":"fish"`) {
+		t.Errorf("up output does not contain the shell metadata:\n%s", out)
+	}
+
+	legacy, legacyOut := runUpForRevisionTest(t, spec.Spec{Image: "localhost/test:latest"}, project, nil)
+	if legacy.Meta.Shell != "" {
+		t.Errorf("legacy metadata shell = %q, want empty", legacy.Meta.Shell)
+	}
+	if strings.Contains(legacyOut, `"shell":`) {
+		t.Errorf("legacy up output unexpectedly contains shell metadata:\n%s", legacyOut)
+	}
+
+	other, _ := runUpForRevisionTest(t, spec.Spec{
+		Image: "localhost/test:latest",
+		Shell: "bash",
+	}, project, nil)
+	firstRevision, err := meta.Revision(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRevision, err := meta.Revision(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstRevision == secondRevision {
+		t.Error("changing the shell did not change the configuration revision")
+	}
 }
 
 func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
