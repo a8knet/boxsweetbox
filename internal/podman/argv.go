@@ -183,19 +183,6 @@ func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bo
 	return args, logical, nil
 }
 
-// ExtraROMounts builds realized and logical mounts for extra read-only binds
-// given on the command line, silently skipping dirs missing on the host.
-func ExtraROMounts(dirs []string) (args, logical []string) {
-	for _, dir := range dirs {
-		if _, err := os.Stat(dir); err != nil {
-			continue
-		}
-		args = append(args, naming.Realpath(dir)+":"+dir+":ro")
-		logical = append(logical, dir+":"+dir+":ro")
-	}
-	return args, logical
-}
-
 // ValidateUnsafeBinds resolves each --unsafe-bind dir to its realpath and
 // rejects dirs that do not exist or that are "/" ("/" is never mounted).
 func ValidateUnsafeBinds(dirs []string) ([]string, error) {

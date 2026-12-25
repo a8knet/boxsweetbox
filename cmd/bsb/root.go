@@ -223,7 +223,7 @@ const containerRefHelp = "A ref is a full container name or any unique dash-alig
 	"podman hex IDs are not accepted."
 
 func newUpCmd(opts *cliOptions) *cobra.Command {
-	var roBinds, unsafeBinds, packages, devShells []string
+	var unsafeBinds, packages, devShells []string
 	var recreate bool
 
 	cmd := &cobra.Command{
@@ -233,7 +233,7 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 			"A trailing :ro or :rw sets a dir's mount mode; the project defaults to rw and extra dirs to ro. " +
 			"Create and start the box container for the given project dirs, reuse it when already running, " +
 			"or recreate it when stopped, without attaching. " +
-			"The project dir is required explicitly; bsb never defaults to the current directory. " +
+			"The project dir is required explicitly; bsb never defaults to the current directory. All dirs must exist. " +
 			"It is the workdir, and only its devShell is used by default. " +
 			"Additional dirs are plain mounts unless selected with --devshell. " +
 			"The container name derives from the canonical project path without its mode suffix; " +
@@ -242,8 +242,7 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 			"Prints the container name on success; pass it as a ref to enter, exec, or down. " +
 			containerRefHelp + " " +
 			"--package names a top-level attr of the pinned nixpkgs, resolved on the host with nix build; " +
-			"--ro-bind dirs missing on the host are skipped. Project dirs on the blocklist " +
-			"(/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
+			"Project dirs on the blocklist (/, $HOME, $XDG_CONFIG_HOME) are refused unless passed via --unsafe-bind.",
 		Args:              usageArgs(cobra.MatchAll(cobra.MinimumNArgs(2), validateBoxArg)),
 		ValidArgsFunction: completeUpArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -253,10 +252,9 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
-			return runUp(r, prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate)
+			return runUp(r, prog, box, s, args[1:], unsafeBinds, packages, devShells, recreate)
 		},
 	}
-	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only (repeatable)")
 	cmd.Flags().StringArrayVar(&unsafeBinds, "unsafe-bind", nil, unsafeBindUsage)
 	cmd.Flags().StringArrayVar(&packages, "package", nil, "add a nixpkgs package to the sandbox PATH (repeatable)")
 	cmd.Flags().StringArrayVar(&devShells, "devshell", nil, "include devShell env and packages from a mounted dir (repeatable)")

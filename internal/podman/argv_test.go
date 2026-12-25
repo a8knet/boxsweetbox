@@ -242,25 +242,6 @@ func TestMountsPairedDst(t *testing.T) {
 	}
 }
 
-func TestExtraROMounts(t *testing.T) {
-	dir := t.TempDir()
-	hit := filepath.Join(dir, "hit")
-	miss := filepath.Join(dir, "miss")
-	if err := os.Mkdir(hit, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	got, logical := ExtraROMounts([]string{hit, miss, ""})
-	want := []string{naming.Realpath(hit) + ":" + hit + ":ro"}
-	if !slices.Equal(got, want) {
-		t.Errorf("ExtraROMounts = %q, want %q", got, want)
-	}
-	wantLogical := []string{hit + ":" + hit + ":ro"}
-	if !slices.Equal(logical, wantLogical) {
-		t.Errorf("logical ExtraROMounts = %q, want %q", logical, wantLogical)
-	}
-}
-
 func TestValidateUnsafeBinds(t *testing.T) {
 	dir := t.TempDir()
 	hit := filepath.Join(dir, "hit")

@@ -718,7 +718,6 @@ func runUp(
 	box string,
 	s spec.Spec,
 	dirs []string,
-	roBinds []string,
 	unsafeBinds []string,
 	packages []string,
 	devShells []string,
@@ -745,18 +744,12 @@ func runUp(
 	}
 	uid := strconv.Itoa(os.Getuid())
 
-	// Label metadata keeps canonical mounts for ls. Revision metadata keeps CLI
-	// bind sources logical; project dirs remain canonical for container identity.
-	metaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(roBinds)+len(unsafe))
-	revisionMetaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(roBinds)+len(unsafeBinds))
+	// Label metadata keeps canonical mounts for ls. Revision metadata keeps
+	// unsafe-bind sources logical; project dirs remain canonical for identity.
+	metaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(unsafe))
+	revisionMetaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(unsafeBinds))
 	metaMounts = append(metaMounts, resolved.mounts...)
 	revisionMetaMounts = append(revisionMetaMounts, resolved.mounts...)
-	for _, d := range roBinds {
-		if _, statErr := os.Stat(d); statErr == nil {
-			metaMounts = append(metaMounts, meta.Mount{Src: naming.Realpath(d), Mode: "ro"})
-			revisionMetaMounts = append(revisionMetaMounts, meta.Mount{Src: d, Mode: "ro"})
-		}
-	}
 	for _, d := range unsafe {
 		metaMounts = append(metaMounts, meta.Mount{Src: d, Mode: "rw"})
 	}
@@ -796,9 +789,6 @@ func runUp(
 		if err != nil {
 			return nil, nil, err
 		}
-		extraArgs, extraLogical := podman.ExtraROMounts(roBinds)
-		args = append(args, extraArgs...)
-		logical = append(logical, extraLogical...)
 		unsafeArgs, unsafeLogical := podman.UnsafeMounts(unsafeBinds)
 		args = append(args, unsafeArgs...)
 		logical = append(logical, unsafeLogical...)

@@ -857,7 +857,6 @@ func TestRunUpDirModes(t *testing.T) {
 				nil,
 				nil,
 				nil,
-				nil,
 				false,
 			)
 			assertErrorResult(t, err, errOut.String(), errorResult{})
@@ -1101,7 +1100,6 @@ func TestRunUpContainerState(t *testing.T) {
 				nil,
 				nil,
 				nil,
-				nil,
 				tc.recreate,
 			)
 			assertErrorResult(t, err, errOut.String(), wantErr)
@@ -1176,7 +1174,7 @@ func TestRunUpUsageErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var errOut bytes.Buffer
 			r := &runner{out: &bytes.Buffer{}, errOut: &errOut}
-			err := runUp(r, prog, "vibe", spec.Spec{}, tc.dirs, nil, tc.unsafeBinds, nil, tc.devShells, false)
+			err := runUp(r, prog, "vibe", spec.Spec{}, tc.dirs, tc.unsafeBinds, nil, tc.devShells, false)
 			want := tc.want
 			want.code = 2
 			assertErrorResult(t, err, errOut.String(), want)
@@ -1227,7 +1225,7 @@ func TestRunUpSilentReplaceFailure(t *testing.T) {
 			return 0
 		},
 	}
-	err = runUp(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil, false)
+	err = runUp(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, false)
 	assertErrorResult(t, err, errOut.String(), errorResult{
 		code: 7, alreadyReported: true, message: "exit status 7",
 		diagnostics: "bsb: remove " + name + ": exit 7\n",
@@ -1258,7 +1256,7 @@ func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 		},
 	}
 	s := spec.Spec{Image: "localhost/test:latest", MountsRW: []string{missingDir}}
-	err := runUp(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false)
+	err := runUp(r, prog, "vibe", s, []string{project}, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("runUp() error = %v; output:\n%s", err, out.String())
 	}
@@ -1275,7 +1273,7 @@ func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 	}
 }
 
-func runUpForRevisionTest(t *testing.T, s spec.Spec, project string, roBinds, unsafeBinds []string) (upConfiguration, string) {
+func runUpForRevisionTest(t *testing.T, s spec.Spec, project string, unsafeBinds []string) (upConfiguration, string) {
 	t.Helper()
 	missing := exec.Command("sh", "-c", "exit 1").Run()
 	var out, errOut bytes.Buffer
@@ -1299,7 +1297,7 @@ func runUpForRevisionTest(t *testing.T, s spec.Spec, project string, roBinds, un
 			return "", nil
 		},
 	}
-	if err := runUp(r, prog, "vibe", s, []string{project}, roBinds, unsafeBinds, nil, nil, false); err != nil {
+	if err := runUp(r, prog, "vibe", s, []string{project}, unsafeBinds, nil, nil, false); err != nil {
 		t.Fatalf("runUp() error = %v; diagnostics:\n%s", err, errOut.String())
 	}
 	return configuration, out.String()
@@ -1311,7 +1309,6 @@ func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
 		kind string
 	}{
 		{name: "spec mount", kind: "spec"},
-		{name: "ro bind", kind: "ro"},
 		{name: "unsafe bind", kind: "unsafe"},
 	}
 	for _, tc := range cases {
@@ -1331,23 +1328,15 @@ func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
 			}
 
 			s := spec.Spec{Image: "localhost/test:latest"}
-			var roBinds, unsafeBinds []string
+			var unsafeBinds []string
 			var mode, logicalMount string
 			var realizedMount func(string) string
 			switch tc.kind {
 			case "spec":
 				s.MountsRO = []string{link + ":/etc/static/nix"}
-				mode = "ro"
 				logicalMount = link + ":/etc/static/nix:ro"
 				realizedMount = func(target string) string {
 					return naming.Realpath(target) + ":/etc/static/nix:ro"
-				}
-			case "ro":
-				roBinds = []string{link}
-				mode = "ro"
-				logicalMount = link + ":" + link + ":ro"
-				realizedMount = func(target string) string {
-					return naming.Realpath(target) + ":" + link + ":ro"
 				}
 			case "unsafe":
 				unsafeBinds = []string{link}
@@ -1358,14 +1347,14 @@ func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
 				}
 			}
 
-			firstConfig, firstOut := runUpForRevisionTest(t, s, project, roBinds, unsafeBinds)
+			firstConfig, firstOut := runUpForRevisionTest(t, s, project, unsafeBinds)
 			if err := os.Remove(link); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(secondTarget, link); err != nil {
 				t.Fatal(err)
 			}
-			secondConfig, secondOut := runUpForRevisionTest(t, s, project, roBinds, unsafeBinds)
+			secondConfig, secondOut := runUpForRevisionTest(t, s, project, unsafeBinds)
 
 			firstRevision, err := meta.Revision(firstConfig)
 			if err != nil {
@@ -1398,7 +1387,7 @@ func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
 
 			if tc.kind == "spec" {
 				s.MountsRO = []string{link + ":/etc/other-nix"}
-				editedConfig, _ := runUpForRevisionTest(t, s, project, nil, nil)
+				editedConfig, _ := runUpForRevisionTest(t, s, project, nil)
 				editedRevision, err := meta.Revision(editedConfig)
 				if err != nil {
 					t.Fatal(err)
@@ -1460,7 +1449,7 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	}
 
 	first := newTestRunner(false)
-	if err := runUp(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); err != nil {
+	if err := runUp(first, prog, "vibe", s, []string{project}, nil, nil, nil, false); err != nil {
 		t.Fatalf("first up error = %v", err)
 	}
 	if storedMeta == "" {
@@ -1478,7 +1467,7 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 		t.Fatalf("second up unexpectedly recreated with %v", args)
 		return 0
 	}
-	if err := runUp(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); err != nil {
+	if err := runUp(second, prog, "vibe", s, []string{project}, nil, nil, nil, false); err != nil {
 		t.Fatalf("second up error = %v, want reuse with nil error", err)
 	}
 }
@@ -1894,7 +1883,7 @@ func TestRunUpReadOnlySkipsNix(t *testing.T) {
 		NixpkgsPath: "/nix/store/test-source",
 		EnvPass:     []string{"PATH", "BSB_APP"},
 	}
-	err := runUp(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil, false)
+	err := runUp(r, prog, "vibe", s, []string{project}, nil, []string{"hello"}, nil, false)
 	wantDiagnostics := "bsb: warning: read-only dry-run skipped package hello; PATH contains a placeholder\n" +
 		"bsb: warning: read-only dry-run skipped devShell " + project + "; environment omitted and PATH contains a placeholder\n"
 	assertErrorResult(t, err, errOut.String(), errorResult{diagnostics: wantDiagnostics})

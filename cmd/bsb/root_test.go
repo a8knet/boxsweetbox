@@ -420,10 +420,14 @@ func TestHelp(t *testing.T) {
 		"up <box> <project> [extra-dir...]", "never defaults to the current directory",
 		":ro or :rw", "project defaults to rw and extra dirs to ro",
 		"canonical project path without its mode suffix", "mount modes and other settings",
+		"All dirs must exist",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(normalized, "--ro-bind") {
+		t.Errorf("up help still mentions removed --ro-bind:\n%s", out)
 	}
 	assertLineWidth(t, out, 100)
 
@@ -722,10 +726,13 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 	upCmd := findSub(t, root, "up")
-	for _, flag := range []string{"ro-bind", "unsafe-bind", "package", "devshell", "recreate"} {
+	for _, flag := range []string{"unsafe-bind", "package", "devshell", "recreate"} {
 		if upCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("up missing flag --%s", flag)
 		}
+	}
+	if upCmd.Flags().Lookup("ro-bind") != nil {
+		t.Error("up still has removed flag --ro-bind")
 	}
 	if upCmd.ValidArgsFunction == nil {
 		t.Error("up missing box completion")
