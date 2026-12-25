@@ -484,14 +484,15 @@ func parseLsRows(out string) []lsRow {
 }
 
 // renderLs writes the default per-box human output: one block per container
-// with its name and metadata. Containers without usable meta get a note
-// instead of failing the whole listing.
+// with its name, status, and metadata. Containers without usable meta get a
+// note instead of failing the whole listing.
 func renderLs(out io.Writer, rows []lsRow) {
 	for i, row := range rows {
 		if i > 0 {
 			fmt.Fprintln(out)
 		}
 		fmt.Fprintln(out, row.Name)
+		fmt.Fprintf(out, "  status: %s\n", row.Status)
 		if !row.hasMeta {
 			fmt.Fprintln(out, "  (no usable meta label)")
 			continue

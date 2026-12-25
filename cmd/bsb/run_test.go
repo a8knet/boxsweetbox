@@ -1525,6 +1525,7 @@ func TestRenderLs(t *testing.T) {
 	rows := []lsRow{
 		{
 			Name:    "bsb-vibe-proj-a1b2c3d4",
+			Status:  "Up 2 hours",
 			Project: "/home/u/proj",
 			Mounts: []meta.Mount{
 				{Src: "/home/u/proj", Mode: "rw"},
@@ -1533,11 +1534,12 @@ func TestRenderLs(t *testing.T) {
 			Packages: []string{"curl", "jq"},
 			hasMeta:  true,
 		},
-		{Name: "bsb-vibe-old-c0ffee00"},
+		{Name: "bsb-vibe-old-c0ffee00", Status: "Exited (0) 3 days ago"},
 	}
 	var buf bytes.Buffer
 	renderLs(&buf, rows)
 	want := `bsb-vibe-proj-a1b2c3d4
+  status: Up 2 hours
   project: /home/u/proj
   mounts:
     /home/u/proj (rw)
@@ -1545,6 +1547,7 @@ func TestRenderLs(t *testing.T) {
   packages: curl, jq
 
 bsb-vibe-old-c0ffee00
+  status: Exited (0) 3 days ago
   (no usable meta label)
 `
 	if buf.String() != want {
@@ -1554,7 +1557,7 @@ bsb-vibe-old-c0ffee00
 	// No packages line when the list is empty.
 	buf.Reset()
 	renderLs(&buf, []lsRow{{
-		Name: "bsb-vibe-proj-a1b2c3d4", Project: "/p",
+		Name: "bsb-vibe-proj-a1b2c3d4", Status: "Created", Project: "/p",
 		Mounts: []meta.Mount{{Src: "/p", Mode: "rw"}}, hasMeta: true,
 	}})
 	if strings.Contains(buf.String(), "packages") {

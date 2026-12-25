@@ -527,7 +527,7 @@ exit 99
 	}{
 		{
 			name: "box default", rows: oneRow, args: []string{"ls", box},
-			want:      name + "\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
+			want:      name + "\n  status: Up 2 hours\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
 			wantQuery: true, wantBoxFilter: true,
 		},
 		{
