@@ -128,27 +128,27 @@ func ExecArgs(name string, interactive, tty bool, command []string) []string {
 	return append(args, command...)
 }
 
-// Mounts builds the -v arguments: read-only binds, read-write binds, optional
-// rw binds and optional ro binds (only when they exist) and the project mounts.
-// Spec entries use native podman volume syntax src[:dst], with the source
-// resolved to its realpath. Project entries are canonical meta.Mount values
-// and use their source as both source and destination with their own mode.
-// Read-write spec binds whose source is missing are created when createMissing
-// is set; resolved project dirs already exist.
-func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bool) ([]string, error) {
-	var mounts []string
+// Mounts builds realized -v arguments and logical mounts for revision hashing.
+// Spec entries use native podman volume syntax src[:dst]. Realized arguments
+// resolve sources to their realpaths; logical mounts keep the sources as
+// written so generation-specific symlink targets do not change the revision.
+// Both forms include optional binds only when they exist and use canonical
+// project mounts. Read-write spec binds whose source is missing are created
+// when createMissing is set; resolved project dirs already exist.
+func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bool) (args, logical []string, err error) {
 	add := func(opts, entry string) {
 		src, dst, _ := strings.Cut(entry, ":")
 		if dst == "" {
 			dst = src
 		}
+		logical = append(logical, src+":"+dst+":"+opts)
 		realpath := naming.Realpath
 		if opts == "rw" {
 			// Only rw mounts may be created later, so only they need a
 			// canonical path for a currently missing source.
 			realpath = naming.RealpathAllowMissing
 		}
-		mounts = append(mounts, realpath(src)+":"+dst+":"+opts)
+		args = append(args, realpath(src)+":"+dst+":"+opts)
 	}
 	srcOf := func(entry string) string {
 		src, _, _ := strings.Cut(entry, ":")
@@ -160,7 +160,7 @@ func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bo
 	for _, entry := range rw {
 		if _, err := os.Stat(srcOf(entry)); os.IsNotExist(err) && createMissing {
 			if err := os.MkdirAll(srcOf(entry), 0o755); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		add("rw", entry)
@@ -176,23 +176,24 @@ func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bo
 		}
 	}
 	for _, project := range projects {
-		mounts = append(mounts, project.Src+":"+project.Src+":"+project.Mode)
+		mount := project.Src + ":" + project.Src + ":" + project.Mode
+		args = append(args, mount)
+		logical = append(logical, mount)
 	}
-	return mounts, nil
+	return args, logical, nil
 }
 
-// ExtraROMounts builds -v arguments for extra read-only binds given on the
-// command line: realpath:dir:ro for each dir that exists on the host, silently
-// skipping missing ones.
-func ExtraROMounts(dirs []string) []string {
-	var mounts []string
+// ExtraROMounts builds realized and logical mounts for extra read-only binds
+// given on the command line, silently skipping dirs missing on the host.
+func ExtraROMounts(dirs []string) (args, logical []string) {
 	for _, dir := range dirs {
 		if _, err := os.Stat(dir); err != nil {
 			continue
 		}
-		mounts = append(mounts, naming.Realpath(dir)+":"+dir+":ro")
+		args = append(args, naming.Realpath(dir)+":"+dir+":ro")
+		logical = append(logical, dir+":"+dir+":ro")
 	}
-	return mounts
+	return args, logical
 }
 
 // ValidateUnsafeBinds resolves each --unsafe-bind dir to its realpath and
@@ -229,17 +230,17 @@ func CheckBlockedProjects(projects, unsafe []string, home, xdgConfig string) err
 	return nil
 }
 
-// UnsafeMounts builds -v arguments for --unsafe-bind dirs, mounted read-write:
-// realpath:dir:rw for each dir. Callers validate the dirs first, so missing
-// ones are skipped defensively.
-func UnsafeMounts(dirs []string) []string {
-	var mounts []string
+// UnsafeMounts builds realized and logical read-write mounts for --unsafe-bind
+// dirs. Callers validate the dirs first, so missing ones are skipped
+// defensively.
+func UnsafeMounts(dirs []string) (args, logical []string) {
 	for _, dir := range dirs {
 		if real := naming.Realpath(dir); real != "" {
-			mounts = append(mounts, real+":"+dir+":rw")
+			args = append(args, real+":"+dir+":rw")
+			logical = append(logical, dir+":"+dir+":rw")
 		}
 	}
-	return mounts
+	return args, logical
 }
 
 // PrintArgs writes one --dry-run command line: "podman" plus the args,

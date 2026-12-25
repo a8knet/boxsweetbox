@@ -1275,6 +1275,142 @@ func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 	}
 }
 
+func runUpForRevisionTest(t *testing.T, s spec.Spec, project string, roBinds, unsafeBinds []string) (upConfiguration, string) {
+	t.Helper()
+	missing := exec.Command("sh", "-c", "exit 1").Run()
+	var out, errOut bytes.Buffer
+	var configuration upConfiguration
+	r := &runner{
+		dryRun: dryRunLive,
+		out:    &out,
+		errOut: &errOut,
+		revisionFn: func(c upConfiguration) (string, error) {
+			configuration = c
+			return meta.Revision(c)
+		},
+		queryFn: func(args ...string) (string, error) {
+			if len(args) > 0 && args[0] == "image" {
+				return "image", nil
+			}
+			if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+				return "", missing
+			}
+			t.Fatalf("unexpected podman query: %v", args)
+			return "", nil
+		},
+	}
+	if err := runUp(r, prog, "vibe", s, []string{project}, roBinds, unsafeBinds, nil, nil, false); err != nil {
+		t.Fatalf("runUp() error = %v; diagnostics:\n%s", err, errOut.String())
+	}
+	return configuration, out.String()
+}
+
+func TestRunUpRevisionIgnoresSymlinkTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		kind string
+	}{
+		{name: "spec mount", kind: "spec"},
+		{name: "ro bind", kind: "ro"},
+		{name: "unsafe bind", kind: "unsafe"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			firstTarget := filepath.Join(root, "generation-a")
+			secondTarget := filepath.Join(root, "generation-b")
+			for _, dir := range []string{project, firstTarget, secondTarget} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := filepath.Join(root, "current")
+			if err := os.Symlink(firstTarget, link); err != nil {
+				t.Fatal(err)
+			}
+
+			s := spec.Spec{Image: "localhost/test:latest"}
+			var roBinds, unsafeBinds []string
+			var mode, logicalMount string
+			var realizedMount func(string) string
+			switch tc.kind {
+			case "spec":
+				s.MountsRO = []string{link + ":/etc/static/nix"}
+				mode = "ro"
+				logicalMount = link + ":/etc/static/nix:ro"
+				realizedMount = func(target string) string {
+					return naming.Realpath(target) + ":/etc/static/nix:ro"
+				}
+			case "ro":
+				roBinds = []string{link}
+				mode = "ro"
+				logicalMount = link + ":" + link + ":ro"
+				realizedMount = func(target string) string {
+					return naming.Realpath(target) + ":" + link + ":ro"
+				}
+			case "unsafe":
+				unsafeBinds = []string{link}
+				mode = "rw"
+				logicalMount = link + ":" + link + ":rw"
+				realizedMount = func(target string) string {
+					return naming.Realpath(target) + ":" + link + ":rw"
+				}
+			}
+
+			firstConfig, firstOut := runUpForRevisionTest(t, s, project, roBinds, unsafeBinds)
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(secondTarget, link); err != nil {
+				t.Fatal(err)
+			}
+			secondConfig, secondOut := runUpForRevisionTest(t, s, project, roBinds, unsafeBinds)
+
+			firstRevision, err := meta.Revision(firstConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondRevision, err := meta.Revision(secondConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if firstRevision != secondRevision {
+				t.Errorf("revision changed with symlink target: %s != %s", firstRevision, secondRevision)
+			}
+			for _, configuration := range []upConfiguration{firstConfig, secondConfig} {
+				if !slices.Contains(configuration.Mounts, logicalMount) {
+					t.Errorf("revision mounts = %q, want logical mount %q", configuration.Mounts, logicalMount)
+				}
+				if tc.kind != "spec" {
+					wantMeta := meta.Mount{Src: link, Mode: mode}
+					if !slices.Contains(configuration.Meta.Mounts, wantMeta) {
+						t.Errorf("revision metadata mounts = %q, want %q", configuration.Meta.Mounts, wantMeta)
+					}
+				}
+			}
+			if want := realizedMount(firstTarget); !strings.Contains(firstOut, want) {
+				t.Errorf("first output missing realized mount %q:\n%s", want, firstOut)
+			}
+			if want := realizedMount(secondTarget); !strings.Contains(secondOut, want) {
+				t.Errorf("second output missing realized mount %q:\n%s", want, secondOut)
+			}
+
+			if tc.kind == "spec" {
+				s.MountsRO = []string{link + ":/etc/other-nix"}
+				editedConfig, _ := runUpForRevisionTest(t, s, project, nil, nil)
+				editedRevision, err := meta.Revision(editedConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if editedRevision == secondRevision {
+					t.Error("genuine spec mount edit did not change the revision")
+				}
+			}
+		})
+	}
+}
+
 func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	project := t.TempDir()
 	missingDir := filepath.Join(project, "new-mount")

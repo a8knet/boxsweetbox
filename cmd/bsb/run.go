@@ -745,17 +745,23 @@ func runUp(
 	}
 	uid := strconv.Itoa(os.Getuid())
 
-	// Record the user-passed project, actual mounts, and package attrs in the
-	// base metadata. The configuration revision is added after Nix resolution.
+	// Label metadata keeps canonical mounts for ls. Revision metadata keeps CLI
+	// bind sources logical; project dirs remain canonical for container identity.
 	metaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(roBinds)+len(unsafe))
+	revisionMetaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(roBinds)+len(unsafeBinds))
 	metaMounts = append(metaMounts, resolved.mounts...)
+	revisionMetaMounts = append(revisionMetaMounts, resolved.mounts...)
 	for _, d := range roBinds {
 		if _, statErr := os.Stat(d); statErr == nil {
 			metaMounts = append(metaMounts, meta.Mount{Src: naming.Realpath(d), Mode: "ro"})
+			revisionMetaMounts = append(revisionMetaMounts, meta.Mount{Src: d, Mode: "ro"})
 		}
 	}
 	for _, d := range unsafe {
 		metaMounts = append(metaMounts, meta.Mount{Src: d, Mode: "rw"})
+	}
+	for _, d := range unsafeBinds {
+		revisionMetaMounts = append(revisionMetaMounts, meta.Mount{Src: d, Mode: "rw"})
 	}
 	desiredMeta := meta.Meta{
 		Version:  meta.Version,
@@ -763,6 +769,8 @@ func runUp(
 		Mounts:   metaMounts,
 		Packages: packages,
 	}
+	revisionMeta := desiredMeta
+	revisionMeta.Mounts = revisionMetaMounts
 
 	// Resolve CLI extras before any podman command so a bad attr aborts early.
 	extraPath, err := resolvePackages(prog, s, packages, r)
@@ -783,23 +791,26 @@ func runUp(
 		return err
 	}
 
-	buildMounts := func(createMissing bool) ([]string, error) {
-		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, resolved.mounts, createMissing)
+	buildMounts := func(createMissing bool) (args, logical []string, err error) {
+		args, logical, err = podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, resolved.mounts, createMissing)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		mounts = append(mounts, podman.ExtraROMounts(roBinds)...)
-		mounts = append(mounts, podman.UnsafeMounts(unsafeBinds)...)
-		return mounts, nil
+		extraArgs, extraLogical := podman.ExtraROMounts(roBinds)
+		args = append(args, extraArgs...)
+		logical = append(logical, extraLogical...)
+		unsafeArgs, unsafeLogical := podman.UnsafeMounts(unsafeBinds)
+		args = append(args, unsafeArgs...)
+		logical = append(logical, unsafeLogical...)
+		return args, logical, nil
 	}
 	// Revision comparison must not create missing host dirs. Real creation
-	// rebuilds the mount list with creation enabled only after reconciliation.
-	mounts, err := buildMounts(false)
+	// rebuilds both mount lists with creation enabled only after reconciliation.
+	mounts, revisionMounts, err := buildMounts(false)
 	if err != nil {
 		return err
 	}
 
-	baseMeta := desiredMeta
 	configuration := func() upConfiguration {
 		return upConfiguration{
 			Version:        meta.Version,
@@ -808,8 +819,8 @@ func runUp(
 			DevEnv:         devEnv,
 			ExtraPath:      extraPath,
 			EnvFileEntries: envFileEntries,
-			Mounts:         mounts,
-			Meta:           baseMeta,
+			Mounts:         revisionMounts,
+			Meta:           revisionMeta,
 		}
 	}
 	revision, err := r.upRevision(configuration())
@@ -846,12 +857,12 @@ func runUp(
 		envs = append(devEnv, envs...)
 
 		if !r.dryRun.enabled() {
-			mounts, err = buildMounts(true)
+			mounts, revisionMounts, err = buildMounts(true)
 			if err != nil {
 				return err
 			}
-			// Store the revision of the configuration actually created after
-			// mount creation, not the comparison snapshot.
+			// Store the revision of the logical configuration actually created
+			// after mount creation, not the comparison snapshot.
 			revision, err = r.upRevision(configuration())
 			if err != nil {
 				return err

@@ -132,7 +132,7 @@ func TestMountsGolden(t *testing.T) {
 		{Src: naming.Realpath(ro), Mode: "rw"},
 		{Src: naming.Realpath(tryROHit), Mode: "ro"},
 	}
-	mounts, err := Mounts(
+	mounts, logical, err := Mounts(
 		[]string{ro},
 		[]string{rw},
 		[]string{tryHit, tryMiss},
@@ -154,6 +154,17 @@ func TestMountsGolden(t *testing.T) {
 	if !slices.Equal(mounts, want) {
 		t.Errorf("Mounts = %q, want %q", mounts, want)
 	}
+	wantLogical := []string{
+		ro + ":" + ro + ":ro",
+		rw + ":" + rw + ":rw",
+		tryHit + ":" + tryHit + ":rw",
+		tryROHit + ":" + tryROHit + ":ro",
+		naming.Realpath(ro) + ":" + naming.Realpath(ro) + ":rw",
+		naming.Realpath(tryROHit) + ":" + naming.Realpath(tryROHit) + ":ro",
+	}
+	if !slices.Equal(logical, wantLogical) {
+		t.Errorf("logical mounts = %q, want %q", logical, wantLogical)
+	}
 	if _, err := os.Stat(rw); err != nil {
 		t.Errorf("rw bind was not created: %v", err)
 	}
@@ -162,7 +173,7 @@ func TestMountsGolden(t *testing.T) {
 func TestMountsMissingWithoutCreation(t *testing.T) {
 	root := t.TempDir()
 	missing := filepath.Join(root, "a", "b")
-	mounts, err := Mounts(nil, []string{missing}, nil, nil, nil, false)
+	mounts, _, err := Mounts(nil, []string{missing}, nil, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +188,7 @@ func TestMountsMissingWithoutCreation(t *testing.T) {
 
 func TestMountsMissingROKeepsEmptySource(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	mounts, err := Mounts([]string{missing}, nil, nil, nil, nil, false)
+	mounts, _, err := Mounts([]string{missing}, nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +210,7 @@ func TestMountsPairedDst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mounts, err := Mounts(
+	mounts, logical, err := Mounts(
 		[]string{src + ":" + dst},
 		[]string{srcNew + ":" + dstNew},
 		[]string{src + ":" + dst, srcMiss + ":" + dstMiss},
@@ -218,6 +229,14 @@ func TestMountsPairedDst(t *testing.T) {
 	if !slices.Equal(mounts, want) {
 		t.Errorf("Mounts = %q, want %q", mounts, want)
 	}
+	wantLogical := []string{
+		src + ":" + dst + ":ro",
+		srcNew + ":" + dstNew + ":rw",
+		src + ":" + dst + ":rw",
+	}
+	if !slices.Equal(logical, wantLogical) {
+		t.Errorf("logical mounts = %q, want %q", logical, wantLogical)
+	}
 	if _, err := os.Stat(srcNew); err != nil {
 		t.Errorf("rw paired source was not created: %v", err)
 	}
@@ -231,10 +250,14 @@ func TestExtraROMounts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := ExtraROMounts([]string{hit, miss, ""})
+	got, logical := ExtraROMounts([]string{hit, miss, ""})
 	want := []string{naming.Realpath(hit) + ":" + hit + ":ro"}
 	if !slices.Equal(got, want) {
 		t.Errorf("ExtraROMounts = %q, want %q", got, want)
+	}
+	wantLogical := []string{hit + ":" + hit + ":ro"}
+	if !slices.Equal(logical, wantLogical) {
+		t.Errorf("logical ExtraROMounts = %q, want %q", logical, wantLogical)
 	}
 }
 
@@ -293,16 +316,44 @@ func TestCheckBlockedProjects(t *testing.T) {
 	}
 }
 
+func TestMountsLogicalOptionalExistence(t *testing.T) {
+	dir := t.TempDir()
+	optional := filepath.Join(dir, "optional")
+	projects := []meta.Mount{{Src: naming.Realpath(dir), Mode: "rw"}}
+	_, before, err := Mounts(nil, nil, []string{optional}, nil, projects, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalMount := optional + ":" + optional + ":rw"
+	if slices.Contains(before, logicalMount) {
+		t.Fatalf("missing optional mount present in logical mounts: %q", before)
+	}
+	if err := os.Mkdir(optional, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, after, err := Mounts(nil, nil, []string{optional}, nil, projects, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(after, logicalMount) {
+		t.Errorf("existing optional mount missing from logical mounts: %q", after)
+	}
+}
+
 func TestUnsafeMounts(t *testing.T) {
 	dir := t.TempDir()
 	hit := filepath.Join(dir, "hit")
 	if err := os.Mkdir(hit, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got := UnsafeMounts([]string{hit, filepath.Join(dir, "miss"), ""})
+	got, logical := UnsafeMounts([]string{hit, filepath.Join(dir, "miss"), ""})
 	want := []string{naming.Realpath(hit) + ":" + hit + ":rw"}
 	if !slices.Equal(got, want) {
 		t.Errorf("UnsafeMounts = %q, want %q", got, want)
+	}
+	wantLogical := []string{hit + ":" + hit + ":rw"}
+	if !slices.Equal(logical, wantLogical) {
+		t.Errorf("logical UnsafeMounts = %q, want %q", logical, wantLogical)
 	}
 }
 
