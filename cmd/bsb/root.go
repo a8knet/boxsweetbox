@@ -86,12 +86,27 @@ func (m *dryRunMode) Type() string { return "mode" }
 func (m dryRunMode) enabled() bool  { return m != dryRunOff }
 func (m dryRunMode) readOnly() bool { return m == dryRunRO }
 
+// cliOptions holds root persistent flag state for one command tree. Writers
+// are invocation-specific and are supplied to newRunner inside RunE.
+type cliOptions struct {
+	dryRun  dryRunMode
+	verbose bool
+}
+
+// bindFlags registers the root persistent flags without changing their
+// parsing, validation, or no-option default behavior.
+func (o *cliOptions) bindFlags(cmd *cobra.Command) {
+	flags := cmd.PersistentFlags()
+	flags.Var(&o.dryRun, "dry-run", "ro=read-only (default), live=Nix writes")
+	flags.Lookup("dry-run").NoOptDefVal = "ro"
+	flags.BoolVar(&o.verbose, "verbose", false, "log commands and exit codes; dry-run wins")
+}
+
 // newRootCmd builds the stable verb-first command tree. Box names are
 // positional args rather than command groups, so they cannot collide with
 // root commands during traversal.
 func newRootCmd() *cobra.Command {
-	var dryRun dryRunMode
-	var verbose bool
+	var opts cliOptions
 
 	root := &cobra.Command{
 		Use:   prog,
@@ -107,9 +122,7 @@ func newRootCmd() *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	root.PersistentFlags().Var(&dryRun, "dry-run", "ro=read-only (default), live=Nix writes")
-	root.PersistentFlags().Lookup("dry-run").NoOptDefVal = "ro"
-	root.PersistentFlags().BoolVar(&verbose, "verbose", false, "log commands and exit codes; dry-run wins")
+	opts.bindFlags(root)
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		// keep pflag's message ("unknown flag: ..."): fang recognizes the
 		// prefix as a usage error and suggests --help
@@ -117,11 +130,11 @@ func newRootCmd() *cobra.Command {
 	})
 
 	root.AddCommand(
-		newUpCmd(&dryRun, &verbose),
-		newDownCmd(&dryRun, &verbose),
-		newEnterCmd(&dryRun, &verbose),
-		newExecCmd(&dryRun, &verbose),
-		newLsCmd(&dryRun, &verbose),
+		newUpCmd(&opts),
+		newDownCmd(&opts),
+		newEnterCmd(&opts),
+		newExecCmd(&opts),
+		newLsCmd(&opts),
 		newBoxesCmd(),
 		newEntrypointCmd(),
 	)
@@ -209,7 +222,7 @@ func completeLsArgs(_ *cobra.Command, args []string, toComplete string) ([]strin
 const containerRefHelp = "A ref is a full container name or any unique dash-aligned suffix across all bsb boxes; " +
 	"podman hex IDs are not accepted."
 
-func newUpCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newUpCmd(opts *cliOptions) *cobra.Command {
 	var roBinds, unsafeBinds, packages, devShells []string
 	var recreate bool
 
@@ -239,10 +252,8 @@ func newUpCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return exitCodeErr(runUp(
-				prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate,
-				*dryRun, *verbose, cmd.OutOrStdout(),
-			))
+			r := opts.newRunner(cmd.OutOrStdout(), nil)
+			return exitCodeErr(runUp(r, prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate))
 		},
 	}
 	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only (repeatable)")
@@ -253,7 +264,7 @@ func newUpCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 	return cmd
 }
 
-func newDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newDownCmd(opts *cliOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "down <ref>|all",
 		Short: "Remove one container, or all interactively",
@@ -265,10 +276,11 @@ func newDownCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeDownArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			r := opts.newRunner(cmd.OutOrStdout(), nil)
 			if args[0] == "all" {
-				return exitCodeErr(runDownAll(prog, *dryRun, *verbose, cmd.OutOrStdout()))
+				return exitCodeErr(runDownAll(r, prog))
 			}
-			return exitCodeErr(runDown(prog, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			return exitCodeErr(runDown(r, prog, args[0]))
 		},
 	}
 }
@@ -327,7 +339,7 @@ func completeFirstContainerRef(laterDirective cobra.ShellCompDirective) cobra.Co
 	}
 }
 
-func newEnterCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newEnterCmd(opts *cliOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "enter <ref>",
 		Short: "Open an interactive shell",
@@ -337,7 +349,8 @@ func newEnterCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveNoFileComp),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return exitCodeErr(runEnter(prog, args[0], *dryRun, *verbose, cmd.OutOrStdout()))
+			r := opts.newRunner(cmd.OutOrStdout(), nil)
+			return exitCodeErr(runEnter(r, prog, args[0]))
 		},
 	}
 }
@@ -364,7 +377,7 @@ func validateExecArgs(_ *cobra.Command, args []string) error {
 	return err
 }
 
-func newExecCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newExecCmd(opts *cliOptions) *cobra.Command {
 	var interactive, tty bool
 	cmd := &cobra.Command{
 		Use:   "exec <ref> -- <command>",
@@ -380,7 +393,8 @@ func newExecCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 			if err != nil {
 				return usageError{err}
 			}
-			return exitCodeErr(runExec(prog, ref, command, interactive, tty, *dryRun, *verbose, cmd.OutOrStdout()))
+			r := opts.newRunner(cmd.OutOrStdout(), nil)
+			return exitCodeErr(runExec(r, prog, ref, command, interactive, tty))
 		},
 	}
 	// Stop parsing bsb flags at the ref so command flags such as
@@ -399,7 +413,7 @@ const lsFormatHelp = "With --format, evaluate a Go template once per container. 
 
 const lsFormatFlagHelp = "Go template per container; json helper emits JSON Lines"
 
-func newLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
+func newLsCmd(opts *cliOptions) *cobra.Command {
 	var format string
 	cmd := &cobra.Command{
 		Use:   "ls [box|all]",
@@ -410,14 +424,15 @@ func newLsCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 		Args:              usageArgs(cobra.MatchAll(cobra.MaximumNArgs(1), validateLsArg)),
 		ValidArgsFunction: completeLsArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			if len(args) == 0 || args[0] == "all" {
-				return runLsAll(*dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
+				return runLsAll(r, format)
 			}
 			box := args[0]
 			if _, err := loadSpec(box); err != nil {
 				return err
 			}
-			return runLs(box, *dryRun, *verbose, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runLs(r, box, format)
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)

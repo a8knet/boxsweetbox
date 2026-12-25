@@ -989,6 +989,53 @@ func TestDryRunFlagModes(t *testing.T) {
 	}
 }
 
+func TestCLIOptionsNewRunner(t *testing.T) {
+	cases := []struct {
+		name        string
+		args        []string
+		wantMode    dryRunMode
+		wantVerbose bool
+	}{
+		{name: "defaults", wantMode: dryRunOff},
+		{name: "bare dry run", args: []string{"--dry-run"}, wantMode: dryRunRO},
+		{name: "live verbose", args: []string{"--dry-run=live", "--verbose"}, wantMode: dryRunLive, wantVerbose: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts cliOptions
+			cmd := &cobra.Command{Use: "test"}
+			opts.bindFlags(cmd)
+			if err := cmd.PersistentFlags().Parse(tc.args); err != nil {
+				t.Fatalf("Parse(%v): %v", tc.args, err)
+			}
+			out := new(bytes.Buffer)
+			errOut := new(bytes.Buffer)
+			cmd.SetOut(out)
+			cmd.SetErr(errOut)
+
+			legacy := opts.newRunner(cmd.OutOrStdout(), nil)
+			listed := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if legacy == listed {
+				t.Error("newRunner reused a runner across invocations")
+			}
+			for _, r := range []*runner{legacy, listed} {
+				if r.dryRun != tc.wantMode || r.verbose != tc.wantVerbose {
+					t.Errorf("runner flags = %q, %v; want %q, %v", r.dryRun, r.verbose, tc.wantMode, tc.wantVerbose)
+				}
+				if r.out != out {
+					t.Error("runner did not preserve the command output writer")
+				}
+			}
+			if legacy.errOut != nil {
+				t.Error("legacy runner lost its nil errOut fallback")
+			}
+			if listed.errOut != errOut {
+				t.Error("ls runner did not preserve the command error writer")
+			}
+		})
+	}
+}
+
 func TestDryRunFlagRejectsInvalidMode(t *testing.T) {
 	for _, value := range []string{"bogus", ""} {
 		_, err := execRoot(t, "--dry-run="+value, "ls")

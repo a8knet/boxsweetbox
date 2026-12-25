@@ -41,9 +41,14 @@ type runner struct {
 	confirmDownAllFn func(count int) (bool, error)
 	nixResolveFn     func(ref string) ([]string, error)
 	nixPrintEnvFn    func(dir, nixpkgsPath string) (data, errOut []byte, err error)
-	forceRecreate    bool
 	revisionFn       func(upConfiguration) (string, error)
 	loadBoxFn        func(box string) error
+}
+
+// newRunner constructs the execution state for one command invocation. A nil
+// errOut deliberately preserves the legacy os.Stderr and TTY fallback.
+func (o *cliOptions) newRunner(out, errOut io.Writer) *runner {
+	return &runner{dryRun: o.dryRun, verbose: o.verbose, out: out, errOut: errOut}
 }
 
 // loadBox exports the resolved box's app name for subsequent podman spawns.
@@ -304,8 +309,7 @@ func (r *runner) resolveRunningContainer(prog, ref string) (lsRow, int) {
 
 // runDown removes the globally resolved, bsb-owned container. The resolved
 // box's spec is loaded before removal so helpers inherit the right app.
-func runDown(prog, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+func runDown(r *runner, prog, ref string) int {
 	target, code := r.resolveContainerRef(prog, ref)
 	if code != 0 {
 		return code
@@ -356,12 +360,7 @@ func (r *runner) confirmDownAll(count int) (bool, error) {
 // interactive confirmation, loading each resolved box before its removal.
 // Real non-interactive use is forbidden; dry-run prints the plan without
 // prompting.
-func runDownAll(prog string, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runDownAllWithRunner(r, prog)
-}
-
-func runDownAllWithRunner(r *runner, prog string) int {
+func runDownAll(r *runner, prog string) int {
 	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
@@ -522,22 +521,21 @@ func renderLsFormat(out io.Writer, tmpl *template.Template, rows []lsRow) error 
 // runLs lists the box's started containers with their meta, all from one
 // podman call. Format errors are usage errors; query failures return wrapped
 // errors so the outer CLI boundary prints them once.
-func runLs(box string, dryRun dryRunMode, verbose bool, format string, out, errOut io.Writer) error {
+func runLs(r *runner, box, format string) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
 	}
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out, errOut: errOut}
 	raw, err := r.query(podman.ListArgs("box="+box, psLsFormat, podman.AppLabel)...)
 	if err != nil {
 		return fmt.Errorf("list containers for box %s: %w", box, err)
 	}
 	rows := parseLsRows(raw)
 	if tmpl == nil {
-		renderLs(out, rows)
+		renderLs(r.out, rows)
 		return nil
 	}
-	if err := renderLsFormat(out, tmpl, rows); err != nil {
+	if err := renderLsFormat(r.out, tmpl, rows); err != nil {
 		return usageError{err}
 	}
 	return nil
@@ -545,12 +543,11 @@ func runLs(box string, dryRun dryRunMode, verbose bool, format string, out, errO
 
 // runLsAll lists every bsb-managed container. Its default output remains
 // compact "box container" lines; --format exposes the same rows as runLs.
-func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Writer) error {
+func runLsAll(r *runner, format string) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
 	}
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out, errOut: errOut}
 	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
 		return fmt.Errorf("list all containers: %w", err)
@@ -558,11 +555,11 @@ func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Wri
 	rows := parseLsRows(raw)
 	if tmpl == nil {
 		for _, row := range rows {
-			fmt.Fprintf(out, "%s %s\n", row.Box, row.Name)
+			fmt.Fprintf(r.out, "%s %s\n", row.Box, row.Name)
 		}
 		return nil
 	}
-	if err := renderLsFormat(out, tmpl, rows); err != nil {
+	if err := renderLsFormat(r.out, tmpl, rows); err != nil {
 		return usageError{err}
 	}
 	return nil
@@ -570,8 +567,7 @@ func runLsAll(dryRun dryRunMode, verbose bool, format string, out, errOut io.Wri
 
 // runEnter opens the default shell in the globally resolved running container;
 // the working dir comes from the container's bsb.meta label, written at up.
-func runEnter(prog, ref string, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
+func runEnter(r *runner, prog, ref string) int {
 	target, code := r.resolveRunningContainer(prog, ref)
 	if code != 0 {
 		return code
@@ -600,12 +596,7 @@ func runEnter(prog, ref string, dryRun dryRunMode, verbose bool, out io.Writer) 
 
 // runExec runs an arbitrary command in the globally resolved running container.
 // Command arguments stay distinct and never pass through a shell.
-func runExec(prog, ref string, command []string, interactive, tty bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out}
-	return runExecWithRunner(r, prog, ref, command, interactive, tty)
-}
-
-func runExecWithRunner(r *runner, prog, ref string, command []string, interactive, tty bool) int {
+func runExec(r *runner, prog, ref string, command []string, interactive, tty bool) int {
 	target, code := r.resolveRunningContainer(prog, ref)
 	if code != 0 {
 		return code
@@ -697,12 +688,18 @@ func resolveUpDirs(box string, args []string) (resolvedUpDirs, error) {
 	}, nil
 }
 
-func runUp(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, recreate bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
-	r := &runner{dryRun: dryRun, verbose: verbose, out: out, forceRecreate: recreate}
-	return runUpWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
-}
-
-func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string) int {
+func runUp(
+	r *runner,
+	prog string,
+	box string,
+	s spec.Spec,
+	dirs []string,
+	roBinds []string,
+	unsafeBinds []string,
+	packages []string,
+	devShells []string,
+	recreate bool,
+) int {
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
@@ -811,7 +808,7 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 		return 1
 	}
 
-	action, code := r.reconcileUp(prog, name, revision)
+	action, code := r.reconcileUp(prog, name, revision, recreate)
 	if code != 0 {
 		return code
 	}
@@ -890,9 +887,9 @@ func (r *runner) upRevision(configuration upConfiguration) (string, error) {
 // reconcileUp chooses the next action without mutating container state.
 // Missing containers are created; identical running containers are reused;
 // identical stopped containers are replaced. Missing or different revisions
-// stop for explicit reconciliation, and forceRecreate selects replacement
-// without comparing revisions. The caller removes after all preparation succeeds.
-func (r *runner) reconcileUp(prog, name, revision string) (upAction, int) {
+// stop for explicit reconciliation, and recreate selects replacement without
+// comparing revisions. The caller removes after all preparation succeeds.
+func (r *runner) reconcileUp(prog, name, revision string, recreate bool) (upAction, int) {
 	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
 		if !podman.IsContainerMissing(err) {
 			fmt.Fprintf(os.Stderr, "%s: cannot check container %s: %v\n", prog, name, err)
@@ -906,7 +903,7 @@ func (r *runner) reconcileUp(prog, name, revision string) (upAction, int) {
 		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
 		return upReuse, 1
 	}
-	if r.forceRecreate {
+	if recreate {
 		return upReplace, 0
 	}
 

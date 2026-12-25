@@ -171,7 +171,7 @@ func TestPromptDownAll(t *testing.T) {
 	}
 }
 
-func TestRunDownAllWithRunner(t *testing.T) {
+func TestRunDownAll(t *testing.T) {
 	const names = "bsb-vibe-a-1\nbsb-vibe-b-2"
 	cases := []struct {
 		name          string
@@ -235,7 +235,7 @@ func TestRunDownAllWithRunner(t *testing.T) {
 					return tc.runCode
 				},
 			}
-			if code := runDownAllWithRunner(r, prog); code != tc.wantCode {
+			if code := runDownAll(r, prog); code != tc.wantCode {
 				t.Errorf("runDownAll() code = %d, want %d", code, tc.wantCode)
 			}
 			if confirmCalls != tc.wantConfirm {
@@ -257,7 +257,7 @@ func TestRunDownAllWithRunner(t *testing.T) {
 	}
 }
 
-func TestRunExecWithRunner(t *testing.T) {
+func TestRunExec(t *testing.T) {
 	const name = "bsb-vibe-proj-1de05146"
 	command := []string{"sh", "-c", "echo hi; exit 3"}
 	defaultArgs := []string{"exec", name, "sh", "-c", "echo hi; exit 3"}
@@ -315,7 +315,7 @@ func TestRunExecWithRunner(t *testing.T) {
 					return tc.runCode
 				},
 			}
-			if code := runExecWithRunner(r, prog, "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
+			if code := runExec(r, prog, "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
 				t.Errorf("runExec() code = %d, want %d", code, tc.wantCode)
 			}
 			if tc.wantArgs != nil {
@@ -469,7 +469,7 @@ func TestRunUpDirModes(t *testing.T) {
 					return "", nil
 				},
 			}
-			code := runUpWithRunner(
+			code := runUp(
 				r,
 				prog,
 				"vibe",
@@ -479,6 +479,7 @@ func TestRunUpDirModes(t *testing.T) {
 				nil,
 				nil,
 				nil,
+				false,
 			)
 			if code != 0 {
 				t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
@@ -523,7 +524,7 @@ func TestRunUpContainerState(t *testing.T) {
 		loadCode      int
 		metaRevision  string
 		metaRaw       string
-		forceRecreate bool
+		recreate      bool
 		dryRun        dryRunMode
 		wantCode      int
 		wantMetaQuery bool
@@ -583,19 +584,19 @@ func TestRunUpContainerState(t *testing.T) {
 			dontWant:      []string{"podman rm ", "podman run "},
 		},
 		{
-			name:          "force recreate replaces running container",
-			running:       "true",
-			metaRevision:  "other-revision",
-			forceRecreate: true,
-			want:          []string{"podman rm -f " + name, "podman run "},
-			dontWant:      []string{"prune"},
+			name:         "force recreate replaces running container",
+			running:      "true",
+			metaRevision: "other-revision",
+			recreate:     true,
+			want:         []string{"podman rm -f " + name, "podman run "},
+			dontWant:     []string{"prune"},
 		},
 		{
-			name:          "force recreate missing only creates",
-			existsErr:     missing,
-			forceRecreate: true,
-			want:          []string{"podman run "},
-			dontWant:      []string{"podman rm "},
+			name:      "force recreate missing only creates",
+			existsErr: missing,
+			recreate:  true,
+			want:      []string{"podman run "},
+			dontWant:  []string{"podman rm "},
 		},
 		{
 			name:          "load failure preserves old container",
@@ -644,9 +645,8 @@ func TestRunUpContainerState(t *testing.T) {
 				mode = dryRunLive
 			}
 			r := &runner{
-				dryRun:        mode,
-				out:           &out,
-				forceRecreate: tc.forceRecreate,
+				dryRun: mode,
+				out:    &out,
 				revisionFn: func(upConfiguration) (string, error) {
 					if mode.readOnly() {
 						t.Error("read-only dry-run called revisionFn")
@@ -688,7 +688,18 @@ func TestRunUpContainerState(t *testing.T) {
 				},
 			}
 
-			code := runUpWithRunner(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil)
+			code := runUp(
+				r,
+				prog,
+				"vibe",
+				spec.Spec{Image: "localhost/test:latest"},
+				[]string{project},
+				nil,
+				nil,
+				nil,
+				nil,
+				tc.recreate,
+			)
 			if code != tc.wantCode {
 				t.Errorf("runUp() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
 			}
@@ -733,7 +744,7 @@ func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 		},
 	}
 	s := spec.Spec{Image: "localhost/test:latest", MountsRW: []string{missingDir}}
-	if code := runUpWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+	if code := runUp(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
 		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
 	}
 	want := filepath.Join(naming.Realpath(project), "new-mount") + ":" + missingDir + ":rw"
@@ -763,7 +774,7 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	t.Setenv("BSB_TEST_VALUE", "first")
 	var storedMeta string
 
-	newRunner := func(exists bool) *runner {
+	newTestRunner := func(exists bool) *runner {
 		return &runner{
 			out: &bytes.Buffer{},
 			queryFn: func(args ...string) (string, error) {
@@ -796,8 +807,8 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 		}
 	}
 
-	first := newRunner(false)
-	if code := runUpWithRunner(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+	first := newTestRunner(false)
+	if code := runUp(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
 		t.Fatalf("first up code = %d, want 0", code)
 	}
 	if storedMeta == "" {
@@ -810,12 +821,12 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	t.Setenv("PATH", "/second/path")
 	t.Setenv("TERM", "second-term")
 	t.Setenv("BSB_TEST_VALUE", "second")
-	second := newRunner(true)
+	second := newTestRunner(true)
 	second.runExitFn = func(args ...string) int {
 		t.Fatalf("second up unexpectedly recreated with %v", args)
 		return 0
 	}
-	if code := runUpWithRunner(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil); code != 0 {
+	if code := runUp(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
 		t.Fatalf("second up code = %d, want reuse with code 0", code)
 	}
 }
@@ -1230,7 +1241,7 @@ func TestRunUpReadOnlySkipsNix(t *testing.T) {
 		NixpkgsPath: "/nix/store/test-source",
 		EnvPass:     []string{"PATH", "BSB_APP"},
 	}
-	code := runUpWithRunner(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil)
+	code := runUp(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil, false)
 	if code != 0 {
 		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
 	}
