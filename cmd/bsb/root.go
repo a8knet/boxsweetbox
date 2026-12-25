@@ -252,8 +252,8 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r := opts.newRunner(cmd.OutOrStdout(), nil)
-			return exitCodeErr(runUp(r, prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate))
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runUp(r, prog, box, s, args[1:], roBinds, unsafeBinds, packages, devShells, recreate)
 		},
 	}
 	cmd.Flags().StringArrayVar(&roBinds, "ro-bind", nil, "bind an extra host directory read-only (repeatable)")
@@ -276,11 +276,11 @@ func newDownCmd(opts *cliOptions) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeDownArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := opts.newRunner(cmd.OutOrStdout(), nil)
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			if args[0] == "all" {
-				return exitCodeErr(runDownAll(r, prog))
+				return runDownAll(r, prog)
 			}
-			return exitCodeErr(runDown(r, prog, args[0]))
+			return runDown(r, args[0])
 		},
 	}
 }
@@ -349,8 +349,8 @@ func newEnterCmd(opts *cliOptions) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveNoFileComp),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := opts.newRunner(cmd.OutOrStdout(), nil)
-			return exitCodeErr(runEnter(r, prog, args[0]))
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runEnter(r, prog, args[0])
 		},
 	}
 }
@@ -393,8 +393,8 @@ func newExecCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return usageError{err}
 			}
-			r := opts.newRunner(cmd.OutOrStdout(), nil)
-			return exitCodeErr(runExec(r, prog, ref, command, interactive, tty))
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return runExec(r, ref, command, interactive, tty)
 		},
 	}
 	// Stop parsing bsb flags at the ref so command flags such as

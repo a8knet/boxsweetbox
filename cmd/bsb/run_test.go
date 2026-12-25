@@ -11,11 +11,41 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"bsb/internal/meta"
 	"bsb/internal/naming"
+	"bsb/internal/nix"
 	"bsb/internal/spec"
 )
+
+type errorResult struct {
+	code            int
+	alreadyReported bool
+	message         string
+	diagnostics     string
+}
+
+func assertErrorResult(t *testing.T, err error, diagnostics string, want errorResult) {
+	t.Helper()
+	if got := exitCode(err); got != want.code {
+		t.Errorf("exit code = %d, want %d (err %v)", got, want.code, err)
+	}
+	var exitErr exitError
+	if got := errors.As(err, &exitErr); got != want.alreadyReported {
+		t.Errorf("errors.As(exitError) = %v, want %v (err %v)", got, want.alreadyReported, err)
+	}
+	if want.message == "" {
+		if err != nil {
+			t.Errorf("error = %v, want nil", err)
+		}
+	} else if err == nil || err.Error() != want.message {
+		t.Errorf("error = %v, want %q", err, want.message)
+	}
+	if diagnostics != want.diagnostics {
+		t.Errorf("diagnostics = %q, want %q", diagnostics, want.diagnostics)
+	}
+}
 
 func TestRunnerDiagnosticsWriter(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -74,6 +104,17 @@ func TestRunnerPhaseUsesInjectedDiagnostics(t *testing.T) {
 	}
 }
 
+func TestRunnerOutIsTerminalDefaultsToWriter(t *testing.T) {
+	r := &runner{out: &bytes.Buffer{}}
+	if r.outIsTerminal() {
+		t.Error("non-file output writer reported as a terminal")
+	}
+	r.outIsTTY = func() bool { return true }
+	if !r.outIsTerminal() {
+		t.Error("injected output TTY check was ignored")
+	}
+}
+
 func TestMatchContainerRef(t *testing.T) {
 	names := []string{"bsb-vibe-proj-a1b2c3d4", "bsb-vibe-other-e5f6a7b8"}
 	cases := []struct {
@@ -127,6 +168,126 @@ func TestMatchContainerRef(t *testing.T) {
 	}
 }
 
+func TestResolveContainerRef(t *testing.T) {
+	const other = "bsb-vibe-other-e5f6a7b8"
+	cases := []struct {
+		name     string
+		ref      string
+		raw      string
+		queryErr error
+		wantName string
+		want     errorResult
+	}{
+		{
+			name: "unique suffix", ref: "e5f6a7b8",
+			raw: other + "\tvibe\t<no value>\tUp\n", wantName: other,
+		},
+		{
+			name: "no match",
+			raw:  other + "\tvibe\t<no value>\tUp\n",
+			want: errorResult{code: 2, message: "no container matching \"deadbeef\""},
+		},
+		{
+			name: "ambiguous ref",
+			raw: "bsb-vibe-a-deadbeef\tvibe\t<no value>\tUp\n" +
+				"bsb-opencode-b-deadbeef\topencode\t<no value>\tUp\n",
+			want: errorResult{code: 2, message: "ambiguous ref \"deadbeef\", matches: " +
+				"bsb-vibe-a-deadbeef, bsb-opencode-b-deadbeef"},
+		},
+		{
+			name:     "query failure",
+			queryErr: errors.New("storage failure"),
+			want:     errorResult{code: 1, message: "list containers: storage failure"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			r := &runner{
+				errOut: &errOut,
+				queryFn: func(args ...string) (string, error) {
+					return tc.raw, tc.queryErr
+				},
+			}
+			ref := tc.ref
+			if ref == "" {
+				ref = "deadbeef"
+			}
+			target, err := r.resolveContainerRef(ref)
+			assertErrorResult(t, err, errOut.String(), tc.want)
+			if target.Name != tc.wantName {
+				t.Errorf("resolved name = %q, want %q", target.Name, tc.wantName)
+			}
+		})
+	}
+}
+
+func TestRunDown(t *testing.T) {
+	const name = "bsb-vibe-a-deadbeef"
+	row := name + "\tvibe\t<no value>\tUp\n"
+	cases := []struct {
+		name        string
+		raw         string
+		queryErr    error
+		loadErr     error
+		runCode     int
+		wantRemoval bool
+		want        errorResult
+	}{
+		{name: "success", raw: row, wantRemoval: true},
+		{
+			name: "no match", raw: "bsb-vibe-other-e5f6a7b8\tvibe\t<no value>\tUp\n",
+			want: errorResult{code: 2, message: "no container matching \"deadbeef\""},
+		},
+		{
+			name: "query failure", queryErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "list containers: storage failure"},
+		},
+		{
+			name: "load failure", raw: row, loadErr: errors.New("missing spec"),
+			want: errorResult{code: 1, message: "missing spec"},
+		},
+		{
+			name: "removal failure", raw: row, runCode: 7, wantRemoval: true,
+			want: errorResult{code: 7, alreadyReported: true, message: "exit status 7"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			var gotArgs []string
+			loadedBox := ""
+			r := &runner{
+				out:    &out,
+				errOut: &errOut,
+				queryFn: func(args ...string) (string, error) {
+					return tc.raw, tc.queryErr
+				},
+				loadBoxFn: func(box string) error {
+					loadedBox = box
+					return tc.loadErr
+				},
+				runExitFn: func(args ...string) int {
+					gotArgs = slices.Clone(args)
+					return tc.runCode
+				},
+			}
+			err := runDown(r, "deadbeef")
+			assertErrorResult(t, err, errOut.String(), tc.want)
+			if tc.wantRemoval {
+				if want := []string{"rm", "-f", name}; !slices.Equal(gotArgs, want) {
+					t.Errorf("removal args = %q, want %q", gotArgs, want)
+				}
+				if loadedBox != "vibe" {
+					t.Errorf("loaded box = %q, want vibe", loadedBox)
+				}
+			} else if gotArgs != nil {
+				t.Errorf("unexpected removal: %q", gotArgs)
+			}
+		})
+	}
+}
+
 func TestPromptDownAll(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -171,38 +332,119 @@ func TestPromptDownAll(t *testing.T) {
 	}
 }
 
+func TestPromptDownAllReadError(t *testing.T) {
+	var out bytes.Buffer
+	approved, err := promptDownAll(iotest.ErrReader(errors.New("read failed")), &out, 1, true)
+	if approved || err == nil || err.Error() != "read failed" {
+		t.Fatalf("promptDownAll() = %v, %v, want false, read failed", approved, err)
+	}
+	if want := "bsb: permanently remove 1 bsb container? [y/N] "; out.String() != want {
+		t.Errorf("prompt = %q, want %q", out.String(), want)
+	}
+}
+
+func TestConfirmDownAllUsesInjectedIO(t *testing.T) {
+	cases := []struct {
+		name         string
+		input        string
+		stdinTTY     bool
+		errTTY       bool
+		wantApproved bool
+		wantErr      bool
+		wantPrompt   string
+	}{
+		{
+			name: "approved", input: "y\n", stdinTTY: true, errTTY: true, wantApproved: true,
+			wantPrompt: "bsb: permanently remove 2 bsb containers? [y/N] ",
+		},
+		{name: "stdin not interactive", input: "y\n", errTTY: true, wantErr: true},
+		{name: "stderr not interactive", input: "y\n", stdinTTY: true, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &runner{
+				in:         strings.NewReader(tc.input),
+				errOut:     &out,
+				stdinIsTTY: func() bool { return tc.stdinTTY },
+				errIsTTY:   func() bool { return tc.errTTY },
+			}
+			approved, err := r.confirmDownAll(2)
+			if tc.wantErr {
+				if !errors.Is(err, errDownAllConfirmation) {
+					t.Fatalf("confirmDownAll() error = %v, want errDownAllConfirmation", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if approved != tc.wantApproved {
+				t.Errorf("confirmDownAll() approved = %v, want %v", approved, tc.wantApproved)
+			}
+			if out.String() != tc.wantPrompt {
+				t.Errorf("prompt = %q, want %q", out.String(), tc.wantPrompt)
+			}
+		})
+	}
+}
+
 func TestRunDownAll(t *testing.T) {
 	const names = "bsb-vibe-a-1\nbsb-vibe-b-2"
 	cases := []struct {
 		name          string
 		raw           string
+		queryErr      error
 		dryRun        dryRunMode
 		confirmResult bool
 		confirmErr    error
 		loadErr       error
 		runCode       int
-		wantCode      int
 		wantConfirm   int
 		wantLoads     int
 		wantRemovals  int
+		want          errorResult
 	}{
 		{name: "no targets"},
-		{name: "non interactive forbidden", raw: names, confirmErr: errDownAllConfirmation, wantCode: 2, wantConfirm: 1},
-		{name: "declined", raw: names, wantConfirm: 1},
+		{
+			name: "non interactive forbidden", raw: names, confirmErr: errDownAllConfirmation,
+			wantConfirm: 1,
+			want:        errorResult{code: 2, message: errDownAllConfirmation.Error()},
+		},
+		{
+			name: "declined", raw: names, wantConfirm: 1,
+			want: errorResult{diagnostics: "bsb: aborted\n"},
+		},
 		{name: "approved", raw: names, confirmResult: true, wantConfirm: 1, wantLoads: 2, wantRemovals: 2},
 		{name: "dry run bypasses prompt", raw: names, dryRun: dryRunRO, wantLoads: 2},
-		{name: "load failure stops", raw: names, confirmResult: true, loadErr: errors.New("missing spec"), wantCode: 1, wantConfirm: 1, wantLoads: 1},
-		{name: "removal failure stops", raw: names, confirmResult: true, runCode: 7, wantCode: 7, wantConfirm: 1, wantLoads: 1, wantRemovals: 1},
+		{
+			name: "query failure", raw: names, queryErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "list all containers: storage failure"},
+		},
+		{
+			name: "confirmation read failure", raw: names, confirmErr: errors.New("read failed"),
+			wantConfirm: 1,
+			want:        errorResult{code: 1, message: "confirmation failed: read failed"},
+		},
+		{
+			name: "load failure stops", raw: names, confirmResult: true, loadErr: errors.New("missing spec"),
+			wantConfirm: 1, wantLoads: 1,
+			want: errorResult{code: 1, message: "missing spec"},
+		},
+		{
+			name: "removal failure stops", raw: names, confirmResult: true, runCode: 7,
+			wantConfirm: 1, wantLoads: 1, wantRemovals: 1,
+			want: errorResult{code: 7, alreadyReported: true, message: "exit status 7"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
+			var out, errOut bytes.Buffer
 			confirmCalls := 0
 			loadCalls := 0
 			var removals [][]string
 			r := &runner{
 				dryRun: tc.dryRun,
 				out:    &out,
+				errOut: &errOut,
 				queryFn: func(args ...string) (string, error) {
 					if !slices.Contains(args, "label=app=bsb") || !slices.Contains(args, psLsFormat) {
 						t.Errorf("bulk listing lost ownership or box fields: %v", args)
@@ -211,7 +453,7 @@ func TestRunDownAll(t *testing.T) {
 					for _, name := range strings.Fields(tc.raw) {
 						fmt.Fprintf(&rows, "%s\tvibe\t<no value>\tUp\n", name)
 					}
-					return rows.String(), nil
+					return rows.String(), tc.queryErr
 				},
 				confirmDownAllFn: func(count int) (bool, error) {
 					confirmCalls++
@@ -235,9 +477,8 @@ func TestRunDownAll(t *testing.T) {
 					return tc.runCode
 				},
 			}
-			if code := runDownAll(r, prog); code != tc.wantCode {
-				t.Errorf("runDownAll() code = %d, want %d", code, tc.wantCode)
-			}
+			err := runDownAll(r, prog)
+			assertErrorResult(t, err, errOut.String(), tc.want)
 			if confirmCalls != tc.wantConfirm {
 				t.Errorf("confirmation calls = %d, want %d", confirmCalls, tc.wantConfirm)
 			}
@@ -257,12 +498,133 @@ func TestRunDownAll(t *testing.T) {
 	}
 }
 
+func TestRunEnterErrors(t *testing.T) {
+	const name = "bsb-vibe-proj-1de05146"
+	row := name + "\tvibe\t<no value>\tUp\n"
+	_, decodeErr := meta.Decode("not-json")
+	if decodeErr == nil {
+		t.Fatal("malformed meta unexpectedly decoded")
+	}
+	cases := []struct {
+		name       string
+		listErr    error
+		running    string
+		inspectErr error
+		loadErr    error
+		metaRaw    string
+		metaErr    error
+		want       errorResult
+	}{
+		{
+			name: "list failure", listErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "list containers: storage failure"},
+		},
+		{
+			name: "not running", running: "false",
+			want: errorResult{code: 1, message: "container " + name + " is not running"},
+		},
+		{
+			name: "inspect failure", running: "true", inspectErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "cannot inspect container " + name + ": storage failure"},
+		},
+		{
+			name: "load box failure", running: "true", loadErr: errors.New("missing spec"),
+			want: errorResult{code: 1, message: "missing spec"},
+		},
+		{
+			name: "meta query failure", running: "true", metaErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "inspect metadata of container " + name + ": storage failure"},
+		},
+		{
+			name: "malformed meta", running: "true", metaRaw: "not-json",
+			want: errorResult{code: 1, message: fmt.Sprintf(
+				"container %s has no usable meta label (%v); recreate it with: %s up vibe <project> [extra-dir...]",
+				name, decodeErr, prog,
+			)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			r := &runner{
+				errOut: &errOut,
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
+						return row, tc.listErr
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+							return tc.metaRaw, tc.metaErr
+						}
+						return tc.running, tc.inspectErr
+					}
+					t.Fatalf("unexpected query: %v", args)
+					return "", nil
+				},
+				loadBoxFn: func(string) error { return tc.loadErr },
+			}
+			err := runEnter(r, prog, "1de05146")
+			assertErrorResult(t, err, errOut.String(), tc.want)
+		})
+	}
+}
+
+func TestRunEnterUsesInjectedOutputTTY(t *testing.T) {
+	const name = "bsb-vibe-proj-1de05146"
+	metaJSON, err := meta.Encode(meta.Meta{Version: meta.Version, Project: "/home/u/proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		outTTY  bool
+		wantTTY bool
+	}{
+		{name: "terminal", outTTY: true, wantTTY: true},
+		{name: "pipe", outTTY: false, wantTTY: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotArgs []string
+			var errOut bytes.Buffer
+			r := &runner{
+				out:    &bytes.Buffer{},
+				errOut: &errOut,
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
+						return name + "\tvibe\t<no value>\tUp\n", nil
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+							return metaJSON, nil
+						}
+						return "true", nil
+					}
+					t.Fatalf("unexpected query: %v", args)
+					return "", nil
+				},
+				loadBoxFn: func(string) error { return nil },
+				outIsTTY:  func() bool { return tc.outTTY },
+				runExitFn: func(args ...string) int {
+					gotArgs = slices.Clone(args)
+					return 0
+				},
+			}
+			err := runEnter(r, prog, "1de05146")
+			assertErrorResult(t, err, errOut.String(), errorResult{})
+			if got := slices.Contains(gotArgs, "-t"); got != tc.wantTTY {
+				t.Errorf("enter args contain -t = %v, want %v: %q", got, tc.wantTTY, gotArgs)
+			}
+		})
+	}
+}
+
 func TestRunExec(t *testing.T) {
 	const name = "bsb-vibe-proj-1de05146"
 	command := []string{"sh", "-c", "echo hi; exit 3"}
 	defaultArgs := []string{"exec", name, "sh", "-c", "echo hi; exit 3"}
 	cases := []struct {
 		name        string
+		listErr     error
 		running     string
 		inspectErr  error
 		interactive bool
@@ -270,32 +632,49 @@ func TestRunExec(t *testing.T) {
 		dryRun      dryRunMode
 		loadErr     error
 		runCode     int
-		wantCode    int
 		wantArgs    []string
 		wantOut     bool
+		want        errorResult
 	}{
 		{name: "running command", running: "true", wantArgs: defaultArgs},
 		{name: "interactive tty", running: "true", interactive: true, tty: true, wantArgs: []string{"exec", "-i", "-t", name, "sh", "-c", "echo hi; exit 3"}},
-		{name: "command exit code", running: "true", runCode: 7, wantCode: 7, wantArgs: defaultArgs},
-		{name: "not running", running: "false", wantCode: 1},
-		{name: "inspect failure", inspectErr: errors.New("storage failure"), wantCode: 1},
-		{name: "load box failure", running: "true", loadErr: errors.New("missing spec"), wantCode: 1},
+		{
+			name: "command exit code", running: "true", runCode: 7, wantArgs: defaultArgs,
+			want: errorResult{code: 7, alreadyReported: true, message: "exit status 7"},
+		},
+		{
+			name: "list failure", listErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "list containers: storage failure"},
+		},
+		{
+			name: "not running", running: "false",
+			want: errorResult{code: 1, message: "container " + name + " is not running"},
+		},
+		{
+			name: "inspect failure", inspectErr: errors.New("storage failure"),
+			want: errorResult{code: 1, message: "cannot inspect container " + name + ": storage failure"},
+		},
+		{
+			name: "load box failure", running: "true", loadErr: errors.New("missing spec"),
+			want: errorResult{code: 1, message: "missing spec"},
+		},
 		{name: "dry run", running: "true", dryRun: dryRunLive, wantOut: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
+			var out, errOut bytes.Buffer
 			var gotArgs []string
 			loadedBox := ""
 			r := &runner{
 				dryRun: tc.dryRun,
 				out:    &out,
+				errOut: &errOut,
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
 						if !slices.Contains(args, "label=app=bsb") {
 							t.Errorf("global resolution lost ownership filter: %v", args)
 						}
-						return name + "\tvibe\t<no value>\tUp 2 hours", nil
+						return name + "\tvibe\t<no value>\tUp 2 hours", tc.listErr
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
 						return tc.running, tc.inspectErr
@@ -315,9 +694,8 @@ func TestRunExec(t *testing.T) {
 					return tc.runCode
 				},
 			}
-			if code := runExec(r, prog, "1de05146", command, tc.interactive, tc.tty); code != tc.wantCode {
-				t.Errorf("runExec() code = %d, want %d", code, tc.wantCode)
-			}
+			err := runExec(r, "1de05146", command, tc.interactive, tc.tty)
+			assertErrorResult(t, err, errOut.String(), tc.want)
 			if tc.wantArgs != nil {
 				if !slices.Equal(gotArgs, tc.wantArgs) {
 					t.Errorf("exec args = %q, want %q", gotArgs, tc.wantArgs)
@@ -448,12 +826,13 @@ func TestRunUpDirModes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
+			var out, errOut bytes.Buffer
 			var configuration upConfiguration
 			missing := exec.Command("sh", "-c", "exit 1").Run()
 			r := &runner{
 				dryRun: dryRunLive,
 				out:    &out,
+				errOut: &errOut,
 				revisionFn: func(c upConfiguration) (string, error) {
 					configuration = c
 					return "test-revision", nil
@@ -469,7 +848,7 @@ func TestRunUpDirModes(t *testing.T) {
 					return "", nil
 				},
 			}
-			code := runUp(
+			err := runUp(
 				r,
 				prog,
 				"vibe",
@@ -481,9 +860,7 @@ func TestRunUpDirModes(t *testing.T) {
 				nil,
 				false,
 			)
-			if code != 0 {
-				t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
-			}
+			assertErrorResult(t, err, errOut.String(), errorResult{})
 			gotModes := make(map[string]string, len(configuration.Meta.Mounts))
 			for _, mount := range configuration.Meta.Mounts {
 				gotModes[mount.Src] = mount.Mode
@@ -513,23 +890,25 @@ func TestRunUpContainerState(t *testing.T) {
 	}
 	missing := exec.Command("sh", "-c", "exit 1").Run()
 	storageFailure := exec.Command("sh", "-c", "exit 125").Run()
+	driftHint := "; rerun the same up command with --recreate to replace it"
 
 	cases := []struct {
-		name          string
-		existsErr     error
-		running       string
-		inspectErr    error
-		metaErr       error
-		imageErr      error
-		loadCode      int
-		metaRevision  string
-		metaRaw       string
-		recreate      bool
-		dryRun        dryRunMode
-		wantCode      int
-		wantMetaQuery bool
-		want          []string
-		dontWant      []string
+		name            string
+		existsErr       error
+		running         string
+		inspectErr      error
+		metaErr         error
+		imageErr        error
+		loadCode        int
+		metaRevision    string
+		metaRaw         string
+		recreate        bool
+		dryRun          dryRunMode
+		wantMetaQuery   bool
+		want            []string
+		dontWant        []string
+		wantErr         errorResult
+		wantDecodeError bool
 	}{
 		{
 			name:      "missing creates without remove",
@@ -556,32 +935,39 @@ func TestRunUpContainerState(t *testing.T) {
 			name:          "running drift aborts",
 			running:       "true",
 			metaRevision:  "other-revision",
-			wantCode:      1,
 			wantMetaQuery: true,
 			dontWant:      []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "container " + name + " has a different configuration" + driftHint,
+			},
 		},
 		{
 			name:          "stopped drift aborts",
 			running:       "false",
 			metaRevision:  "other-revision",
-			wantCode:      1,
 			wantMetaQuery: true,
 			dontWant:      []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "container " + name + " has a different configuration" + driftHint,
+			},
 		},
 		{
 			name:          "missing revision aborts",
 			running:       "true",
-			wantCode:      1,
 			wantMetaQuery: true,
 			dontWant:      []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "container " + name + " has no configuration revision" + driftHint,
+			},
 		},
 		{
-			name:          "malformed revision aborts",
-			running:       "true",
-			metaRaw:       "not-json",
-			wantCode:      1,
-			wantMetaQuery: true,
-			dontWant:      []string{"podman rm ", "podman run "},
+			name:            "malformed revision aborts",
+			running:         "true",
+			metaRaw:         "not-json",
+			wantMetaQuery:   true,
+			dontWant:        []string{"podman rm ", "podman run "},
+			wantErr:         errorResult{code: 1},
+			wantDecodeError: true,
 		},
 		{
 			name:         "force recreate replaces running container",
@@ -604,41 +990,50 @@ func TestRunUpContainerState(t *testing.T) {
 			metaRevision:  "test-revision",
 			imageErr:      errors.New("missing image"),
 			loadCode:      7,
-			wantCode:      7,
 			wantMetaQuery: true,
 			dontWant:      []string{"podman rm ", "podman run "},
+			wantErr:       errorResult{code: 7, alreadyReported: true, message: "exit status 7"},
 		},
 		{
 			name:      "exists operational error aborts",
 			existsErr: storageFailure,
-			wantCode:  1,
 			dontWant:  []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "cannot check container " + name + ": exit status 125",
+			},
 		},
 		{
 			name:       "running inspect operational error aborts",
 			inspectErr: storageFailure,
-			wantCode:   1,
 			dontWant:   []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "cannot inspect container " + name + ": exit status 125",
+			},
 		},
 		{
 			name:          "meta inspect operational error aborts",
 			running:       "true",
 			metaErr:       storageFailure,
-			wantCode:      1,
 			wantMetaQuery: true,
 			dontWant:      []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				code: 1, message: "cannot inspect configuration of " + name + ": exit status 125",
+			},
 		},
 		{
 			name:     "read-only running skips revision comparison",
 			running:  "true",
 			dryRun:   dryRunRO,
 			dontWant: []string{"podman rm ", "podman run "},
+			wantErr: errorResult{
+				diagnostics: "bsb: warning: read-only dry-run cannot compare configuration revision of " + name + "\n",
+			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var out bytes.Buffer
+			var out, errOut bytes.Buffer
 			metaQueries := 0
 			mode := tc.dryRun
 			if mode == dryRunOff {
@@ -647,6 +1042,7 @@ func TestRunUpContainerState(t *testing.T) {
 			r := &runner{
 				dryRun: mode,
 				out:    &out,
+				errOut: &errOut,
 				revisionFn: func(upConfiguration) (string, error) {
 					if mode.readOnly() {
 						t.Error("read-only dry-run called revisionFn")
@@ -688,7 +1084,15 @@ func TestRunUpContainerState(t *testing.T) {
 				},
 			}
 
-			code := runUp(
+			wantErr := tc.wantErr
+			if tc.wantDecodeError {
+				_, decodeErr := meta.Decode(tc.metaRaw)
+				if decodeErr == nil {
+					t.Fatal("malformed meta unexpectedly decoded")
+				}
+				wantErr.message = fmt.Sprintf("cannot compare configuration of %s: %v%s", name, decodeErr, driftHint)
+			}
+			err := runUp(
 				r,
 				prog,
 				"vibe",
@@ -700,9 +1104,7 @@ func TestRunUpContainerState(t *testing.T) {
 				nil,
 				tc.recreate,
 			)
-			if code != tc.wantCode {
-				t.Errorf("runUp() code = %d, want %d; output:\n%s", code, tc.wantCode, out.String())
-			}
+			assertErrorResult(t, err, errOut.String(), wantErr)
 			wantMetaQueries := 0
 			if tc.wantMetaQuery {
 				wantMetaQueries = 1
@@ -724,14 +1126,126 @@ func TestRunUpContainerState(t *testing.T) {
 	}
 }
 
+func TestRunUpUsageErrors(t *testing.T) {
+	project := t.TempDir()
+	missing := filepath.Join(project, "missing")
+	unsafeDir := t.TempDir()
+	outside := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	realHome := naming.Realpath(home)
+
+	cases := []struct {
+		name        string
+		dirs        []string
+		unsafeBinds []string
+		devShells   []string
+		want        errorResult
+	}{
+		{
+			name: "missing unsafe bind", dirs: []string{project}, unsafeBinds: []string{missing},
+			want: errorResult{message: fmt.Sprintf("usage error: cannot resolve --unsafe-bind dir %q", missing)},
+		},
+		{
+			name: "missing project", dirs: []string{missing},
+			want: errorResult{message: fmt.Sprintf("usage error: cannot resolve dir %q", missing)},
+		},
+		{
+			name: "blocked project", dirs: []string{home},
+			want: errorResult{message: "usage error: refusing to mount " + realHome +
+				" as a project dir; pass it via --unsafe-bind to allow it"},
+		},
+		{
+			name: "missing devshell", dirs: []string{project}, devShells: []string{missing},
+			want: errorResult{message: fmt.Sprintf("usage error: cannot resolve --devshell dir %q", missing)},
+		},
+		{
+			name: "devshell outside start set", dirs: []string{project}, devShells: []string{outside},
+			want: errorResult{message: fmt.Sprintf("usage error: --devshell dir %q is not one of the up dirs", outside)},
+		},
+		{
+			name: "unsafe warning precedes usage error", dirs: []string{missing}, unsafeBinds: []string{unsafeDir},
+			want: errorResult{
+				message:     fmt.Sprintf("usage error: cannot resolve dir %q", missing),
+				diagnostics: "bsb: warning: --unsafe-bind mounts " + unsafeDir + " read-write into the sandbox\n",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			r := &runner{out: &bytes.Buffer{}, errOut: &errOut}
+			err := runUp(r, prog, "vibe", spec.Spec{}, tc.dirs, nil, tc.unsafeBinds, nil, tc.devShells, false)
+			want := tc.want
+			want.code = 2
+			assertErrorResult(t, err, errOut.String(), want)
+		})
+	}
+}
+
+func TestRunUpSilentReplaceFailure(t *testing.T) {
+	project := t.TempDir()
+	name, _, _, err := naming.Resolve("vibe", []string{project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaJSON, err := meta.Encode(meta.Meta{Version: meta.Version, Project: project, Revision: "test-revision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotArgs []string
+	var errOut bytes.Buffer
+	r := &runner{
+		out:    &bytes.Buffer{},
+		errOut: &errOut,
+		revisionFn: func(upConfiguration) (string, error) {
+			return "test-revision", nil
+		},
+		queryFn: func(args ...string) (string, error) {
+			if len(args) > 0 && args[0] == "image" {
+				return "image", nil
+			}
+			if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+				return "", nil
+			}
+			if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+				if strings.Contains(strings.Join(args, " "), "bsb.meta") {
+					return metaJSON, nil
+				}
+				return "false", nil
+			}
+			t.Fatalf("unexpected podman query: %v", args)
+			return "", nil
+		},
+		silentFn: func(args ...string) int {
+			gotArgs = slices.Clone(args)
+			return 7
+		},
+		runExitFn: func(args ...string) int {
+			t.Fatalf("podman run ran after failed removal: %v", args)
+			return 0
+		},
+	}
+	err = runUp(r, prog, "vibe", spec.Spec{Image: "localhost/test:latest"}, []string{project}, nil, nil, nil, nil, false)
+	assertErrorResult(t, err, errOut.String(), errorResult{
+		code: 7, alreadyReported: true, message: "exit status 7",
+		diagnostics: "bsb: remove " + name + ": exit 7\n",
+	})
+	if want := []string{"rm", "-f", name}; !slices.Equal(gotArgs, want) {
+		t.Errorf("removal args = %q, want %q", gotArgs, want)
+	}
+}
+
 func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 	project := t.TempDir()
 	missingDir := filepath.Join(project, "new-mount")
 	missing := exec.Command("sh", "-c", "exit 1").Run()
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	r := &runner{
 		dryRun: dryRunLive,
 		out:    &out,
+		errOut: &errOut,
 		queryFn: func(args ...string) (string, error) {
 			if len(args) > 0 && args[0] == "image" {
 				return "image", nil
@@ -744,9 +1258,11 @@ func TestRunUpLiveDryRunMissingMount(t *testing.T) {
 		},
 	}
 	s := spec.Spec{Image: "localhost/test:latest", MountsRW: []string{missingDir}}
-	if code := runUp(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
-		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
+	err := runUp(r, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false)
+	if err != nil {
+		t.Fatalf("runUp() error = %v; output:\n%s", err, out.String())
 	}
+	assertErrorResult(t, err, errOut.String(), errorResult{})
 	want := filepath.Join(naming.Realpath(project), "new-mount") + ":" + missingDir + ":rw"
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("output missing canonical mount %q:\n%s", want, out.String())
@@ -808,8 +1324,8 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 	}
 
 	first := newTestRunner(false)
-	if code := runUp(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
-		t.Fatalf("first up code = %d, want 0", code)
+	if err := runUp(first, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); err != nil {
+		t.Fatalf("first up error = %v", err)
 	}
 	if storedMeta == "" {
 		t.Fatal("first up did not store metadata")
@@ -826,8 +1342,8 @@ func TestRunUpRevisionSurvivesMountCreation(t *testing.T) {
 		t.Fatalf("second up unexpectedly recreated with %v", args)
 		return 0
 	}
-	if code := runUp(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); code != 0 {
-		t.Fatalf("second up code = %d, want reuse with code 0", code)
+	if err := runUp(second, prog, "vibe", s, []string{project}, nil, nil, nil, nil, false); err != nil {
+		t.Fatalf("second up error = %v, want reuse with nil error", err)
 	}
 }
 
@@ -1211,10 +1727,11 @@ func TestRunUpReadOnlySkipsNix(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing := exec.Command("sh", "-c", "exit 1").Run()
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	r := &runner{
 		dryRun: dryRunRO,
 		out:    &out,
+		errOut: &errOut,
 		queryFn: func(args ...string) (string, error) {
 			if len(args) > 0 && args[0] == "image" {
 				return "image", nil
@@ -1241,10 +1758,10 @@ func TestRunUpReadOnlySkipsNix(t *testing.T) {
 		NixpkgsPath: "/nix/store/test-source",
 		EnvPass:     []string{"PATH", "BSB_APP"},
 	}
-	code := runUp(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil, false)
-	if code != 0 {
-		t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
-	}
+	err := runUp(r, prog, "vibe", s, []string{project}, nil, nil, []string{"hello"}, nil, false)
+	wantDiagnostics := "bsb: warning: read-only dry-run skipped package hello; PATH contains a placeholder\n" +
+		"bsb: warning: read-only dry-run skipped devShell " + project + "; environment omitted and PATH contains a placeholder\n"
+	assertErrorResult(t, err, errOut.String(), errorResult{diagnostics: wantDiagnostics})
 	for _, want := range []string{
 		"# skipped: read-only mode",
 		"<unresolved-package-hello>",
@@ -1331,5 +1848,120 @@ func TestResolveDevShellsLiveDryRun(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "nix ") || strings.Contains(out.String(), "# skipped") {
 		t.Errorf("live dry-run output =\n%s", out.String())
+	}
+}
+
+func TestResolvePackagesWarnings(t *testing.T) {
+	t.Run("no bin dir", func(t *testing.T) {
+		var errOut bytes.Buffer
+		r := &runner{
+			dryRun: dryRunLive,
+			out:    &bytes.Buffer{},
+			errOut: &errOut,
+			nixResolveFn: func(string) ([]string, error) {
+				return []string{t.TempDir()}, nil
+			},
+		}
+		got, err := resolvePackages(prog, spec.Spec{NixpkgsPath: "/nix/store/test-source"}, []string{"hello"}, r)
+		assertErrorResult(t, err, errOut.String(), errorResult{
+			diagnostics: "bsb: warning: package hello has no bin dir, skipped\n",
+		})
+		if len(got) != 0 {
+			t.Errorf("resolvePackages() = %q, want no paths", got)
+		}
+	})
+
+	t.Run("read-only skip", func(t *testing.T) {
+		var errOut bytes.Buffer
+		r := &runner{
+			dryRun: dryRunRO,
+			out:    &bytes.Buffer{},
+			errOut: &errOut,
+			nixResolveFn: func(string) ([]string, error) {
+				t.Fatal("read-only dry-run called nix.Resolve")
+				return nil, nil
+			},
+		}
+		got, err := resolvePackages(prog, spec.Spec{NixpkgsPath: "/nix/store/test-source"}, []string{"hello"}, r)
+		assertErrorResult(t, err, errOut.String(), errorResult{
+			diagnostics: "bsb: warning: read-only dry-run skipped package hello; PATH contains a placeholder\n",
+		})
+		if want := []string{"<unresolved-package-hello>"}; !slices.Equal(got, want) {
+			t.Errorf("resolvePackages() = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestResolveDevShellsWarnings(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "flake.nix"), []byte("{ }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, parseErr := nix.DevEnv([]byte("not-json"))
+	if parseErr == nil {
+		t.Fatal("malformed dev env unexpectedly parsed")
+	}
+	cases := []struct {
+		name         string
+		data         []byte
+		nixStderr    []byte
+		resolveErr   error
+		verbose      bool
+		wantNotFound bool
+		want         errorResult
+	}{
+		{
+			name:       "no devshell",
+			nixStderr:  []byte("error: flake does not provide attribute devShells\n"),
+			resolveErr: errors.New("exit status 1"),
+			want: errorResult{
+				diagnostics: "bsb: warning: " + dir + " has no devShell, binding only\n",
+			},
+		},
+		{
+			name:       "evaluation failure verbose",
+			nixStderr:  []byte("first line\nsecond line\n"),
+			resolveErr: errors.New("exit status 1"),
+			verbose:    true,
+			want: errorResult{
+				diagnostics: "bsb: warning: " + dir + " devShell evaluation failed, binding only\n" +
+					"first line\nsecond line\n",
+			},
+		},
+		{
+			name: "malformed dev env",
+			data: []byte("not-json"),
+			want: errorResult{
+				diagnostics: fmt.Sprintf("bsb: warning: cannot parse dev env of %s: %v\n", dir, parseErr),
+			},
+		},
+		{
+			name:         "nix not found",
+			resolveErr:   exec.ErrNotFound,
+			wantNotFound: true,
+			want:         errorResult{code: 1, message: exec.ErrNotFound.Error()},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errOut bytes.Buffer
+			r := &runner{
+				dryRun:  dryRunLive,
+				verbose: tc.verbose,
+				out:     &bytes.Buffer{},
+				errOut:  &errOut,
+				nixPrintEnvFn: func(string, string) ([]byte, []byte, error) {
+					return tc.data, tc.nixStderr, tc.resolveErr
+				},
+			}
+			path, env, err := resolveDevShells(prog, spec.Spec{}, []string{dir}, r)
+			assertErrorResult(t, err, errOut.String(), tc.want)
+			if tc.wantNotFound && !errors.Is(err, exec.ErrNotFound) {
+				t.Errorf("resolveDevShells() error = %v, want exec.ErrNotFound", err)
+			}
+			if len(path) != 0 || len(env) != 0 {
+				t.Errorf("resolveDevShells() = path %v, env %v, want both empty", path, env)
+			}
+		})
 	}
 }

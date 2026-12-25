@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"text/template"
 	"time"
 
@@ -26,17 +25,21 @@ import (
 // runner executes podman commands, honoring the output modes: dry-run prints
 // each command to out and suppresses podman mutations; verbose prints each
 // command to errOut before running it and its exit code after. errOut defaults
-// to os.Stderr for compatibility with the legacy helpers. Dry-run wins if both
-// are set. RO dry-run also skips Nix realization; live dry-run resolves packages
-// and devShells so its printed PATH and environment are real.
+// to os.Stderr for directly constructed runners. Dry-run wins if both are set.
+// RO dry-run also skips Nix realization; live dry-run resolves packages and
+// devShells so its printed PATH and environment are real.
 type runner struct {
 	dryRun           dryRunMode
 	verbose          bool
 	out              io.Writer
 	errOut           io.Writer
+	in               io.Reader
 	errIsTTY         func() bool
+	stdinIsTTY       func() bool
+	outIsTTY         func() bool
 	queryFn          func(args ...string) (string, error)
 	runExitFn        func(args ...string) int
+	silentFn         func(args ...string) int
 	loadImageFn      func(stream string) int
 	confirmDownAllFn func(count int) (bool, error)
 	nixResolveFn     func(ref string) ([]string, error)
@@ -46,7 +49,7 @@ type runner struct {
 }
 
 // newRunner constructs the execution state for one command invocation. A nil
-// errOut deliberately preserves the legacy os.Stderr and TTY fallback.
+// errOut retains the os.Stderr and TTY defaults for directly constructed runners.
 func (o *cliOptions) newRunner(out, errOut io.Writer) *runner {
 	return &runner{dryRun: o.dryRun, verbose: o.verbose, out: out, errOut: errOut}
 }
@@ -69,19 +72,45 @@ func (r *runner) errWriter() io.Writer {
 	return os.Stderr
 }
 
+func fileIsTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func (r *runner) errIsTerminal() bool {
 	if r.errIsTTY != nil {
 		return r.errIsTTY()
 	}
 	if r.errOut == nil {
-		return stderrIsTTY()
+		return fileIsTerminal(os.Stderr)
 	}
 	f, ok := r.errOut.(*os.File)
-	if !ok {
-		return false
+	return ok && fileIsTerminal(f)
+}
+
+func (r *runner) input() io.Reader {
+	if r.in != nil {
+		return r.in
 	}
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return os.Stdin
+}
+
+func (r *runner) stdinIsTerminal() bool {
+	if r.stdinIsTTY != nil {
+		return r.stdinIsTTY()
+	}
+	return stdinIsTTY()
+}
+
+func (r *runner) outIsTerminal() bool {
+	if r.outIsTTY != nil {
+		return r.outIsTTY()
+	}
+	if r.out == nil {
+		return stdoutIsTTY()
+	}
+	f, ok := r.out.(*os.File)
+	return ok && fileIsTerminal(f)
 }
 
 func (r *runner) show(args []string) {
@@ -125,10 +154,10 @@ func (r *runner) report(code int) {
 }
 
 // run executes a mutating command with stdio wired through.
-func (r *runner) run(args ...string) int {
+func (r *runner) run(args ...string) error {
 	r.show(args)
 	if r.dryRun.enabled() {
-		return 0
+		return nil
 	}
 	runExit := r.runExitFn
 	if runExit == nil {
@@ -136,18 +165,28 @@ func (r *runner) run(args ...string) int {
 	}
 	code := runExit(args...)
 	r.report(code)
-	return code
+	if code == 0 {
+		return nil
+	}
+	return exitError{code}
 }
 
 // silent executes a command discarding its output.
-func (r *runner) silent(args ...string) int {
+func (r *runner) silent(args ...string) error {
 	r.show(args)
 	if r.dryRun.enabled() {
-		return 0
+		return nil
 	}
-	code := podman.RunSilent(args...)
+	silent := r.silentFn
+	if silent == nil {
+		silent = podman.RunSilent
+	}
+	code := silent(args...)
 	r.report(code)
-	return code
+	if code == 0 {
+		return nil
+	}
+	return exitError{code}
 }
 
 // query runs a read-only command and returns its trimmed stdout.
@@ -165,19 +204,25 @@ func (r *runner) query(args ...string) (string, error) {
 }
 
 // loadImage streams the image tarball into podman load.
-func (r *runner) loadImage(stream string) int {
+func (r *runner) loadImage(stream string) error {
 	r.showLoad(stream)
 	if r.loadImageFn != nil {
 		code := r.loadImageFn(stream)
 		r.report(code)
-		return code
+		if code == 0 {
+			return nil
+		}
+		return exitError{code}
 	}
 	if r.dryRun.enabled() {
-		return 0
+		return nil
 	}
 	code := podman.LoadImage(stream)
 	r.report(code)
-	return code
+	if code == 0 {
+		return nil
+	}
+	return exitError{code}
 }
 
 // printBlock writes one podman command line for --dry-run, followed by a
@@ -188,19 +233,12 @@ func printBlock(w io.Writer, args []string) {
 }
 
 func stdoutIsTTY() bool {
-	fi, err := os.Stdout.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return fileIsTerminal(os.Stdout)
 }
 
 func stdinIsTTY() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return fileIsTerminal(os.Stdin)
 }
-
-var stderrIsTTY = sync.OnceValue(func() bool {
-	fi, err := os.Stderr.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
-})
 
 // phaseTo runs fn with progress feedback on w when progress is set:
 // "bsb: <msg>..." while running, updated in place via carriage return to
@@ -274,49 +312,44 @@ func matchContainerTarget(rows []lsRow, ref string) (lsRow, error) {
 // globally. The ownership label filter is part of the safety boundary: an
 // unrelated container with a matching name is never a candidate. Usage
 // problems (no match, ambiguous) exit 2, podman failures exit 1.
-func (r *runner) resolveContainerRef(prog, ref string) (lsRow, int) {
+func (r *runner) resolveContainerRef(ref string) (lsRow, error) {
 	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return lsRow{}, 1
+		return lsRow{}, fmt.Errorf("list containers: %w", err)
 	}
 	target, err := matchContainerTarget(parseLsRows(raw), ref)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return lsRow{}, 2
+		return lsRow{}, usageError{err}
 	}
-	return target, 0
+	return target, nil
 }
 
 // resolveRunningContainer resolves ref globally and verifies that the target
 // is running, sharing the behavior needed by enter and exec.
-func (r *runner) resolveRunningContainer(prog, ref string) (lsRow, int) {
-	target, code := r.resolveContainerRef(prog, ref)
-	if code != 0 {
-		return lsRow{}, code
+func (r *runner) resolveRunningContainer(ref string) (lsRow, error) {
+	target, err := r.resolveContainerRef(ref)
+	if err != nil {
+		return lsRow{}, err
 	}
 	running, err := r.query(podman.InspectRunningArgs(target.Name)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, target.Name, err)
-		return lsRow{}, 1
+		return lsRow{}, fmt.Errorf("cannot inspect container %s: %w", target.Name, err)
 	}
 	if running != "true" {
-		fmt.Fprintf(os.Stderr, "%s: container %s is not running\n", prog, target.Name)
-		return lsRow{}, 1
+		return lsRow{}, fmt.Errorf("container %s is not running", target.Name)
 	}
-	return target, 0
+	return target, nil
 }
 
 // runDown removes the globally resolved, bsb-owned container. The resolved
 // box's spec is loaded before removal so helpers inherit the right app.
-func runDown(r *runner, prog, ref string) int {
-	target, code := r.resolveContainerRef(prog, ref)
-	if code != 0 {
-		return code
+func runDown(r *runner, ref string) error {
+	target, err := r.resolveContainerRef(ref)
+	if err != nil {
+		return err
 	}
 	if err := r.loadBox(target.Box); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return err
 	}
 	return r.run(podman.RemoveArgs(target.Name)...)
 }
@@ -353,48 +386,44 @@ func (r *runner) confirmDownAll(count int) (bool, error) {
 	if r.confirmDownAllFn != nil {
 		return r.confirmDownAllFn(count)
 	}
-	return promptDownAll(os.Stdin, os.Stderr, count, stdinIsTTY() && stderrIsTTY())
+	return promptDownAll(r.input(), r.errWriter(), count, r.stdinIsTerminal() && r.errIsTerminal())
 }
 
 // runDownAll removes every bsb-managed container (label app=bsb) after
 // interactive confirmation, loading each resolved box before its removal.
 // Real non-interactive use is forbidden; dry-run prints the plan without
 // prompting.
-func runDownAll(r *runner, prog string) int {
+func runDownAll(r *runner, prog string) error {
 	raw, err := r.query(podman.ListArgs(podman.AppLabel, psLsFormat)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return fmt.Errorf("list all containers: %w", err)
 	}
 	rows := parseLsRows(raw)
 	if len(rows) == 0 {
-		return 0
+		return nil
 	}
 	if !r.dryRun.enabled() {
 		approved, err := r.confirmDownAll(len(rows))
 		if errors.Is(err, errDownAllConfirmation) {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-			return 2
+			return usageError{err}
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: confirmation failed: %v\n", prog, err)
-			return 1
+			return fmt.Errorf("confirmation failed: %w", err)
 		}
 		if !approved {
-			fmt.Fprintln(os.Stderr, prog+": aborted")
-			return 0
+			fmt.Fprintln(r.errWriter(), prog+": aborted")
+			return nil
 		}
 	}
 	for _, row := range rows {
 		if err := r.loadBox(row.Box); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-			return 1
+			return err
 		}
-		if code := r.run(podman.RemoveArgs(row.Name)...); code != 0 {
-			return code
+		if err := r.run(podman.RemoveArgs(row.Name)...); err != nil {
+			return err
 		}
 	}
-	return 0
+	return nil
 }
 
 // psMetaFormat is the shared podman ps format for container completion: name,
@@ -567,43 +596,38 @@ func runLsAll(r *runner, format string) error {
 
 // runEnter opens the default shell in the globally resolved running container;
 // the working dir comes from the container's bsb.meta label, written at up.
-func runEnter(r *runner, prog, ref string) int {
-	target, code := r.resolveRunningContainer(prog, ref)
-	if code != 0 {
-		return code
+func runEnter(r *runner, prog, ref string) error {
+	target, err := r.resolveRunningContainer(ref)
+	if err != nil {
+		return err
 	}
 	if err := r.loadBox(target.Box); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return err
 	}
 	raw, err := r.query(podman.InspectMetaArgs(target.Name)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return fmt.Errorf("inspect metadata of container %s: %w", target.Name, err)
 	}
 	m, err := meta.Decode(raw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: container %s has no usable meta label (%v); recreate it with: %s up %s <project> [extra-dir...]\n", prog, target.Name, err, prog, target.Box)
-		return 1
+		return fmt.Errorf("container %s has no usable meta label (%w); recreate it with: %s up %s <project> [extra-dir...]", target.Name, err, prog, target.Box)
 	}
 	self, err := os.Executable()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return fmt.Errorf("locate executable: %w", err)
 	}
-	return r.run(podman.EnterArgs(target.Name, m.Project, stdoutIsTTY(), self)...)
+	return r.run(podman.EnterArgs(target.Name, m.Project, r.outIsTerminal(), self)...)
 }
 
 // runExec runs an arbitrary command in the globally resolved running container.
 // Command arguments stay distinct and never pass through a shell.
-func runExec(r *runner, prog, ref string, command []string, interactive, tty bool) int {
-	target, code := r.resolveRunningContainer(prog, ref)
-	if code != 0 {
-		return code
+func runExec(r *runner, ref string, command []string, interactive, tty bool) error {
+	target, err := r.resolveRunningContainer(ref)
+	if err != nil {
+		return err
 	}
 	if err := r.loadBox(target.Box); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 1
+		return err
 	}
 	return r.run(podman.ExecArgs(target.Name, interactive, tty, command)...)
 }
@@ -699,29 +723,25 @@ func runUp(
 	packages []string,
 	devShells []string,
 	recreate bool,
-) int {
+) error {
 	unsafe, err := podman.ValidateUnsafeBinds(unsafeBinds)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
+		return err
 	}
 	for _, d := range unsafeBinds {
-		fmt.Fprintf(os.Stderr, "%s: warning: --unsafe-bind mounts %s read-write into the sandbox\n", prog, d)
+		fmt.Fprintf(r.errWriter(), "%s: warning: --unsafe-bind mounts %s read-write into the sandbox\n", prog, d)
 	}
 	resolved, err := resolveUpDirs(box, dirs)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
+		return err
 	}
 	name, project, projects := resolved.name, resolved.project, resolved.projects
 	if err := podman.CheckBlockedProjects(projects, unsafe, os.Getenv("HOME"), os.Getenv("XDG_CONFIG_HOME")); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
+		return err
 	}
 	selectedDevShells, err := selectDevShellDirs(project, projects, devShells)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		return 2
+		return err
 	}
 	uid := strconv.Itoa(os.Getuid())
 
@@ -747,13 +767,11 @@ func runUp(
 	// Resolve CLI extras before any podman command so a bad attr aborts early.
 	extraPath, err := resolvePackages(prog, s, packages, r)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 	devPath, devEnv, err := resolveDevShells(prog, s, selectedDevShells, r)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 	extraPath = append(extraPath, devPath...)
 
@@ -762,8 +780,7 @@ func runUp(
 	// resolved devShell/package outputs are configuration and remain included.
 	envFileEntries, err := podman.ParseEnvFile(s.EnvFile)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 
 	buildMounts := func(createMissing bool) ([]string, error) {
@@ -779,8 +796,7 @@ func runUp(
 	// rebuilds the mount list with creation enabled only after reconciliation.
 	mounts, err := buildMounts(false)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 
 	baseMeta := desiredMeta
@@ -798,35 +814,32 @@ func runUp(
 	}
 	revision, err := r.upRevision(configuration())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 	desiredMeta.Revision = revision
 	metaJSON, err := meta.Encode(desiredMeta)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, prog+":", err)
-		return 1
+		return err
 	}
 
-	action, code := r.reconcileUp(prog, name, revision, recreate)
-	if code != 0 {
-		return code
+	action, err := r.reconcileUp(prog, name, revision, recreate)
+	if err != nil {
+		return err
 	}
 	if action != upReuse {
 		if _, err := r.query(podman.ImageExistsArgs(s.Image)...); err != nil {
-			var loadCode int
+			var loadErr error
 			r.phase("loading image "+s.Image, func() {
-				loadCode = r.loadImage(s.ImageStream)
+				loadErr = r.loadImage(s.ImageStream)
 			})
-			if loadCode != 0 {
-				return loadCode
+			if loadErr != nil {
+				return loadErr
 			}
 		}
 
 		envs, err := podman.EnvArgs(s, os.Environ(), extraPath)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, prog+":", err)
-			return 1
+			return err
 		}
 		// DevShell vars go first so spec/envFile entries win on conflict
 		// (podman applies the last -e for a duplicated key).
@@ -835,35 +848,37 @@ func runUp(
 		if !r.dryRun.enabled() {
 			mounts, err = buildMounts(true)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, prog+":", err)
-				return 1
+				return err
 			}
 			// Store the revision of the configuration actually created after
 			// mount creation, not the comparison snapshot.
 			revision, err = r.upRevision(configuration())
 			if err != nil {
-				fmt.Fprintln(os.Stderr, prog+":", err)
-				return 1
+				return err
 			}
 			desiredMeta.Revision = revision
 			metaJSON, err = meta.Encode(desiredMeta)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, prog+":", err)
-				return 1
+				return err
 			}
 		}
 		// All failure-prone preparation happens before the old container is
 		// removed, so a failed load or build leaves the old container intact.
 		if action == upReplace {
-			if code := r.silent(podman.RemoveArgs(name)...); code != 0 {
-				return code
+			if err := r.silent(podman.RemoveArgs(name)...); err != nil {
+				var exitErr exitError
+				if errors.As(err, &exitErr) {
+					fmt.Fprintf(r.errWriter(), "%s: remove %s: exit %d\n", prog, name, exitErr.code)
+				}
+				return err
 			}
 		}
+		var runErr error
 		r.phase("starting container "+name, func() {
-			code = r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...)
+			runErr = r.run(podman.RunArgs(s, box, name, project, envs, mounts, uid, metaJSON)...)
 		})
-		if code != 0 {
-			return code
+		if runErr != nil {
+			return runErr
 		}
 	}
 	if !r.dryRun.enabled() {
@@ -871,7 +886,7 @@ func runUp(
 		// on both the created and already-running paths.
 		fmt.Fprintln(r.out, name)
 	}
-	return 0
+	return nil
 }
 
 func (r *runner) upRevision(configuration upConfiguration) (string, error) {
@@ -889,55 +904,48 @@ func (r *runner) upRevision(configuration upConfiguration) (string, error) {
 // identical stopped containers are replaced. Missing or different revisions
 // stop for explicit reconciliation, and recreate selects replacement without
 // comparing revisions. The caller removes after all preparation succeeds.
-func (r *runner) reconcileUp(prog, name, revision string, recreate bool) (upAction, int) {
+func (r *runner) reconcileUp(prog, name, revision string, recreate bool) (upAction, error) {
 	if _, err := r.query(podman.ContainerExistsArgs(name)...); err != nil {
 		if !podman.IsContainerMissing(err) {
-			fmt.Fprintf(os.Stderr, "%s: cannot check container %s: %v\n", prog, name, err)
-			return upReuse, 1
+			return upReuse, fmt.Errorf("cannot check container %s: %w", name, err)
 		}
-		return upCreate, 0
+		return upCreate, nil
 	}
 
 	running, err := r.query(podman.InspectRunningArgs(name)...)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot inspect container %s: %v\n", prog, name, err)
-		return upReuse, 1
+		return upReuse, fmt.Errorf("cannot inspect container %s: %w", name, err)
 	}
 	if recreate {
-		return upReplace, 0
+		return upReplace, nil
 	}
 
 	if r.dryRun.readOnly() {
-		fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run cannot compare configuration revision of %s\n", prog, name)
+		fmt.Fprintf(r.errWriter(), "%s: warning: read-only dry-run cannot compare configuration revision of %s\n", prog, name)
 	} else {
 		raw, err := r.query(podman.InspectMetaArgs(name)...)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: cannot inspect configuration of %s: %v\n", prog, name, err)
-			return upReuse, 1
+			return upReuse, fmt.Errorf("cannot inspect configuration of %s: %w", name, err)
 		}
 		existing, decodeErr := meta.Decode(raw)
-		drift := false
+		var driftErr error
 		switch {
 		case decodeErr != nil:
-			fmt.Fprintf(os.Stderr, "%s: cannot compare configuration of %s: %v\n", prog, name, decodeErr)
-			drift = true
+			driftErr = fmt.Errorf("cannot compare configuration of %s: %w", name, decodeErr)
 		case existing.Revision == "":
-			fmt.Fprintf(os.Stderr, "%s: container %s has no configuration revision\n", prog, name)
-			drift = true
+			driftErr = fmt.Errorf("container %s has no configuration revision", name)
 		case existing.Revision != revision:
-			fmt.Fprintf(os.Stderr, "%s: container %s has a different configuration\n", prog, name)
-			drift = true
+			driftErr = fmt.Errorf("container %s has a different configuration", name)
 		}
-		if drift {
-			fmt.Fprintf(os.Stderr, "%s: rerun the same up command with --recreate to replace it\n", prog)
-			return upReuse, 1
+		if driftErr != nil {
+			return upReuse, fmt.Errorf("%w; rerun the same up command with --recreate to replace it", driftErr)
 		}
 	}
 
 	if running != "true" {
-		return upReplace, 0
+		return upReplace, nil
 	}
-	return upReuse, 0
+	return upReuse, nil
 }
 
 // resolvePackages realises each --package name from the pinned nixpkgs and
@@ -957,7 +965,7 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 		line := "nix " + strings.Join(nix.BuildArgs(ref), " ")
 		if r.showNix(line) {
 			extra = append(extra, "<unresolved-package-"+name+">")
-			fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run skipped package %s; PATH contains a placeholder\n", prog, name)
+			fmt.Fprintf(r.errWriter(), "%s: warning: read-only dry-run skipped package %s; PATH contains a placeholder\n", prog, name)
 			continue
 		}
 		var outs []string
@@ -983,7 +991,7 @@ func resolvePackages(prog string, s spec.Spec, names []string, r *runner) ([]str
 			}
 		}
 		if !added {
-			fmt.Fprintf(os.Stderr, "%s: warning: package %s has no bin dir, skipped\n", prog, name)
+			fmt.Fprintf(r.errWriter(), "%s: warning: package %s has no bin dir, skipped\n", prog, name)
 		}
 	}
 	return extra, nil
@@ -1048,7 +1056,7 @@ func resolveDevShells(prog string, s spec.Spec, dirs []string, r *runner) (path,
 		line := "nix " + strings.Join(nix.PrintDevEnvArgs(p, s.NixpkgsPath), " ")
 		if r.showNix(line) {
 			path = append(path, "<unresolved-devshell-"+filepath.Base(p)+">")
-			fmt.Fprintf(os.Stderr, "%s: warning: read-only dry-run skipped devShell %s; environment omitted and PATH contains a placeholder\n", prog, p)
+			fmt.Fprintf(r.errWriter(), "%s: warning: read-only dry-run skipped devShell %s; environment omitted and PATH contains a placeholder\n", prog, p)
 			continue
 		}
 		var data, nixStderr []byte
@@ -1065,18 +1073,18 @@ func resolveDevShells(prog string, s spec.Spec, dirs []string, r *runner) (path,
 				return nil, nil, resolveErr
 			}
 			if nix.NoDevShell(nixStderr) {
-				fmt.Fprintf(os.Stderr, "%s: warning: %s has no devShell, binding only\n", prog, p)
+				fmt.Fprintf(r.errWriter(), "%s: warning: %s has no devShell, binding only\n", prog, p)
 			} else {
-				fmt.Fprintf(os.Stderr, "%s: warning: %s devShell evaluation failed, binding only\n", prog, p)
+				fmt.Fprintf(r.errWriter(), "%s: warning: %s devShell evaluation failed, binding only\n", prog, p)
 			}
 			if r.verbose && len(nixStderr) > 0 {
-				fmt.Fprintln(os.Stderr, strings.TrimRight(string(nixStderr), "\n"))
+				fmt.Fprintln(r.errWriter(), strings.TrimRight(string(nixStderr), "\n"))
 			}
 			continue
 		}
 		dp, de, parseErr := nix.DevEnv(data)
 		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "%s: warning: cannot parse dev env of %s: %v\n", prog, p, parseErr)
+			fmt.Fprintf(r.errWriter(), "%s: warning: cannot parse dev env of %s: %v\n", prog, p, parseErr)
 			continue
 		}
 		path = append(path, dp...)

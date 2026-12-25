@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"bsb/internal/meta"
+	"bsb/internal/naming"
 	"bsb/internal/spec"
 )
 
@@ -811,19 +812,27 @@ fi
 `)
 	t.Setenv("FAKE_LS_ROW", name+"\t"+box+"\t<no value>\tUp 2 hours")
 	for _, tc := range []struct {
-		name     string
-		code     string
-		wantCode int
+		name         string
+		code         string
+		wantCode     int
+		wantReported bool
 	}{
 		{name: "success", code: "0", wantCode: 0},
-		{name: "command failure", code: "7", wantCode: 7},
+		{name: "command failure", code: "7", wantCode: 7, wantReported: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAKE_EXEC_CODE", tc.code)
 			resetCalls(t, log)
-			_, err := execRoot(t, "exec", "1de05146", "--", "sh", "-c", "true")
+			out, err := execRoot(t, "exec", "1de05146", "--", "sh", "-c", "true")
 			if got := exitCode(err); got != tc.wantCode {
 				t.Errorf("exec exit code = %d, want %d (err %v)", got, tc.wantCode, err)
+			}
+			var exitErr exitError
+			if got := errors.As(err, &exitErr); got != tc.wantReported {
+				t.Errorf("errors.As(exitError) = %v, want %v (err %v)", got, tc.wantReported, err)
+			}
+			if out != "" {
+				t.Errorf("exec diagnostics = %q, want none", out)
 			}
 			calls := readCalls(t, log)
 			if !strings.Contains(calls, "label=app=bsb") {
@@ -881,9 +890,19 @@ exit 99
 	t.Run("down rejects cross box ambiguity", func(t *testing.T) {
 		t.Setenv("FAKE_LS_ROWS", "bsb-vibe-a-deadbeef\tvibe\t<no value>\tUp\nbsb-opencode-b-deadbeef\topencode\t<no value>\tUp")
 		resetCalls(t, log)
-		_, err := execRoot(t, "down", "deadbeef")
+		out, err := execRoot(t, "down", "deadbeef")
 		if got := exitCode(err); got != 2 {
 			t.Fatalf("exit code = %d, want 2 (err %v)", got, err)
+		}
+		if !errors.Is(err, errUsage) {
+			t.Errorf("error = %v, want usage classification", err)
+		}
+		var exitErr exitError
+		if errors.As(err, &exitErr) {
+			t.Errorf("error = %v, want ordinary usage error not exitError", err)
+		}
+		if got := strings.Count(strings.ToLower(out), "ambiguous ref"); got != 1 {
+			t.Errorf("ambiguity diagnostic count = %d, want 1: %q", got, out)
 		}
 		if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
 			t.Errorf("ambiguous ref removed a container:\n%s", calls)
@@ -892,9 +911,15 @@ exit 99
 	t.Run("down does not resolve an unlisted full name", func(t *testing.T) {
 		t.Setenv("FAKE_LS_ROWS", "bsb-other-other-e5f6a7b8\tother\t<no value>\tUp")
 		resetCalls(t, log)
-		_, err := execRoot(t, "down", name)
+		out, err := execRoot(t, "down", name)
 		if got := exitCode(err); got != 2 {
 			t.Fatalf("exit code = %d, want 2 (err %v)", got, err)
+		}
+		if !errors.Is(err, errUsage) {
+			t.Errorf("error = %v, want usage classification", err)
+		}
+		if got := strings.Count(strings.ToLower(out), "no container matching"); got != 1 {
+			t.Errorf("no-match diagnostic count = %d, want 1: %q", got, out)
 		}
 		calls := readCalls(t, log)
 		if !strings.Contains(calls, "label=app=bsb") || strings.Contains(calls, "rm -f") {
@@ -918,6 +943,24 @@ exit 99
 	})
 }
 
+func TestUpUsageDiagnosticUsesCommandErrorWriter(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	out, err := execRoot(t, "up", testBox(t), missing)
+	if got := exitCode(err); got != 2 {
+		t.Fatalf("up usage exit = %d, want 2 (err %v)", got, err)
+	}
+	if !errors.Is(err, naming.ErrUsage) {
+		t.Errorf("error = %v, want naming usage classification", err)
+	}
+	var exitErr exitError
+	if errors.As(err, &exitErr) {
+		t.Errorf("error = %v, want ordinary usage error not exitError", err)
+	}
+	if got := strings.Count(strings.ToLower(out), "usage error: cannot resolve dir"); got != 1 {
+		t.Errorf("up diagnostic count = %d, want 1: %q", got, out)
+	}
+}
+
 func TestDownAllNonInteractiveForbidden(t *testing.T) {
 	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
   printf '%s\n' "$FAKE_NAMES"
@@ -934,9 +977,19 @@ exit 99
 	t.Setenv("FAKE_NAMES", rows)
 
 	resetCalls(t, log)
-	_, err := execRoot(t, "down", "all")
+	out, err := execRoot(t, "down", "all")
 	if got := exitCode(err); got != 2 {
 		t.Fatalf("non-interactive down all exit = %d, want 2 (err %v)", got, err)
+	}
+	if !errors.Is(err, errUsage) {
+		t.Errorf("error = %v, want usage classification", err)
+	}
+	var exitErr exitError
+	if errors.As(err, &exitErr) {
+		t.Errorf("error = %v, want ordinary usage error not exitError", err)
+	}
+	if got := strings.Count(strings.ToLower(out), "down all is interactive only"); got != 1 {
+		t.Errorf("confirmation diagnostic count = %d, want 1: %q", got, out)
 	}
 	if calls := readCalls(t, log); strings.Contains(calls, "rm -f") {
 		t.Errorf("non-interactive down all removed containers:\n%s", calls)
@@ -952,7 +1005,7 @@ exit 99
 	}
 
 	resetCalls(t, log)
-	out, err := execRoot(t, "--dry-run", "down", "all")
+	out, err = execRoot(t, "--dry-run", "down", "all")
 	if err != nil {
 		t.Fatalf("dry-run down all: %v", err)
 	}
@@ -1013,24 +1066,21 @@ func TestCLIOptionsNewRunner(t *testing.T) {
 			cmd.SetOut(out)
 			cmd.SetErr(errOut)
 
-			legacy := opts.newRunner(cmd.OutOrStdout(), nil)
-			listed := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
-			if legacy == listed {
+			first := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			second := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if first == second {
 				t.Error("newRunner reused a runner across invocations")
 			}
-			for _, r := range []*runner{legacy, listed} {
+			for _, r := range []*runner{first, second} {
 				if r.dryRun != tc.wantMode || r.verbose != tc.wantVerbose {
 					t.Errorf("runner flags = %q, %v; want %q, %v", r.dryRun, r.verbose, tc.wantMode, tc.wantVerbose)
 				}
 				if r.out != out {
 					t.Error("runner did not preserve the command output writer")
 				}
-			}
-			if legacy.errOut != nil {
-				t.Error("legacy runner lost its nil errOut fallback")
-			}
-			if listed.errOut != errOut {
-				t.Error("ls runner did not preserve the command error writer")
+				if r.errOut != errOut {
+					t.Error("runner did not preserve the command error writer")
+				}
 			}
 		})
 	}
