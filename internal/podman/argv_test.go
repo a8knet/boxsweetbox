@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"bsb/internal/meta"
 	"bsb/internal/naming"
 	"bsb/internal/spec"
 )
@@ -127,7 +128,18 @@ func TestMountsGolden(t *testing.T) {
 		}
 	}
 
-	mounts, err := Mounts([]string{ro}, []string{rw}, []string{tryHit, tryMiss}, []string{tryROHit, tryROMiss}, []string{ro, ""}, true)
+	projectMounts := []meta.Mount{
+		{Src: naming.Realpath(ro), Mode: "rw"},
+		{Src: naming.Realpath(tryROHit), Mode: "ro"},
+	}
+	mounts, err := Mounts(
+		[]string{ro},
+		[]string{rw},
+		[]string{tryHit, tryMiss},
+		[]string{tryROHit, tryROMiss},
+		projectMounts,
+		true,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +148,8 @@ func TestMountsGolden(t *testing.T) {
 		naming.Realpath(rw) + ":" + rw + ":rw",
 		naming.Realpath(tryHit) + ":" + tryHit + ":rw",
 		naming.Realpath(tryROHit) + ":" + tryROHit + ":ro",
-		naming.Realpath(ro) + ":" + ro + ":rw",
-		"::rw", // empty project entry: failed realpath stays empty
+		naming.Realpath(ro) + ":" + naming.Realpath(ro) + ":rw",
+		naming.Realpath(tryROHit) + ":" + naming.Realpath(tryROHit) + ":ro",
 	}
 	if !slices.Equal(mounts, want) {
 		t.Errorf("Mounts = %q, want %q", mounts, want)

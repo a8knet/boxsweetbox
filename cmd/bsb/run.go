@@ -636,6 +636,67 @@ const (
 	upReplace
 )
 
+type resolvedUpDirs struct {
+	name     string
+	project  string
+	projects []string
+	ordered  []string
+	mounts   []meta.Mount
+}
+
+// parseUpDir splits an exact trailing mode suffix. Other colons remain part
+// of the path; defaultMode applies when no suffix is present.
+func parseUpDir(arg, defaultMode string) (path, mode string) {
+	for _, suffixMode := range []string{"ro", "rw"} {
+		suffix := ":" + suffixMode
+		if strings.HasSuffix(arg, suffix) {
+			return strings.TrimSuffix(arg, suffix), suffixMode
+		}
+	}
+	return arg, defaultMode
+}
+
+// resolveUpDirs parses modes before canonicalization so container identity
+// never includes a suffix. The primary dir defaults to rw and extras to ro.
+// Duplicate canonical dirs keep their first occurrence and mode.
+func resolveUpDirs(box string, args []string) (resolvedUpDirs, error) {
+	paths := make([]string, len(args))
+	modes := make([]string, len(args))
+	for i, arg := range args {
+		defaultMode := "ro"
+		if i == 0 {
+			defaultMode = "rw"
+		}
+		paths[i], modes[i] = parseUpDir(arg, defaultMode)
+	}
+
+	name, project, projects, err := naming.Resolve(box, paths)
+	if err != nil {
+		return resolvedUpDirs{}, err
+	}
+	ordered := make([]string, 0, len(paths))
+	modesByPath := make(map[string]string, len(paths))
+	for i, path := range paths {
+		real := naming.Realpath(path)
+		if _, seen := modesByPath[real]; seen {
+			continue
+		}
+		modesByPath[real] = modes[i]
+		ordered = append(ordered, real)
+	}
+	mounts := make([]meta.Mount, 0, len(projects))
+	for _, path := range projects {
+		mounts = append(mounts, meta.Mount{Src: path, Mode: modesByPath[path]})
+	}
+	return resolvedUpDirs{
+		name:     name,
+		project:  project,
+		projects: projects,
+		ordered:  ordered,
+		mounts:   mounts,
+	}, nil
+}
+
 func runUp(prog, box string, s spec.Spec, dirs, roBinds, unsafeBinds, packages, devShells []string, recreate bool, dryRun dryRunMode, verbose bool, out io.Writer) int {
 	r := &runner{dryRun: dryRun, verbose: verbose, out: out, forceRecreate: recreate}
 	return runUpWithRunner(r, prog, box, s, dirs, roBinds, unsafeBinds, packages, devShells)
@@ -650,11 +711,12 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	for _, d := range unsafeBinds {
 		fmt.Fprintf(os.Stderr, "%s: warning: --unsafe-bind mounts %s read-write into the sandbox\n", prog, d)
 	}
-	name, project, projects, err := naming.Resolve(box, dirs)
+	resolved, err := resolveUpDirs(box, dirs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 2
 	}
+	name, project, projects := resolved.name, resolved.project, resolved.projects
 	if err := podman.CheckBlockedProjects(projects, unsafe, os.Getenv("HOME"), os.Getenv("XDG_CONFIG_HOME")); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
 		return 2
@@ -666,25 +728,10 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	}
 	uid := strconv.Itoa(os.Getuid())
 
-	// Keep canonical argument order for the revision while mounts remain a
-	// sorted unique set. Duplicate arguments do not change desired state.
-	orderedDirs := make([]string, 0, len(dirs))
-	seenDirs := make(map[string]bool, len(dirs))
-	for _, d := range dirs {
-		real := naming.Realpath(d)
-		if seenDirs[real] {
-			continue
-		}
-		seenDirs[real] = true
-		orderedDirs = append(orderedDirs, real)
-	}
-
 	// Record the user-passed project, actual mounts, and package attrs in the
 	// base metadata. The configuration revision is added after Nix resolution.
-	metaMounts := make([]meta.Mount, 0, len(projects)+len(roBinds)+len(unsafe))
-	for _, p := range projects {
-		metaMounts = append(metaMounts, meta.Mount{Src: p, Mode: "rw"})
-	}
+	metaMounts := make([]meta.Mount, 0, len(resolved.mounts)+len(roBinds)+len(unsafe))
+	metaMounts = append(metaMounts, resolved.mounts...)
 	for _, d := range roBinds {
 		if _, statErr := os.Stat(d); statErr == nil {
 			metaMounts = append(metaMounts, meta.Mount{Src: naming.Realpath(d), Mode: "ro"})
@@ -723,7 +770,7 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 	}
 
 	buildMounts := func(createMissing bool) ([]string, error) {
-		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, projects, createMissing)
+		mounts, err := podman.Mounts(s.MountsRO, s.MountsRW, s.MountsTry, s.MountsTryRO, resolved.mounts, createMissing)
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +791,7 @@ func runUpWithRunner(r *runner, prog, box string, s spec.Spec, dirs, roBinds, un
 		return upConfiguration{
 			Version:        meta.Version,
 			Spec:           s,
-			Dirs:           orderedDirs,
+			Dirs:           resolved.ordered,
 			DevEnv:         devEnv,
 			ExtraPath:      extraPath,
 			EnvFileEntries: envFileEntries,

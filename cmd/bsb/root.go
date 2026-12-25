@@ -217,12 +217,14 @@ func newUpCmd(dryRun *dryRunMode, verbose *bool) *cobra.Command {
 		Use:   "up <box> <dir> [dir...]",
 		Short: "Ensure the box container is running",
 		Long: "Syntax: up <box> <project> [extra-dir...]. " +
+			"A trailing :ro or :rw sets a dir's mount mode; the project defaults to rw and extra dirs to ro. " +
 			"Create and start the box container for the given project dirs, reuse it when already running, " +
 			"or recreate it when stopped, without attaching. " +
 			"The project dir is required explicitly; bsb never defaults to the current directory. " +
 			"It is the workdir, and only its devShell is used by default. " +
 			"Additional dirs are plain mounts unless selected with --devshell. " +
-			"The container name derives from the project dir; other settings form a configuration revision. " +
+			"The container name derives from the canonical project path without its mode suffix; " +
+			"mount modes and other settings form a configuration revision. " +
 			"If an existing container has a different revision, up stops; rerun with --recreate to replace it. " +
 			"Prints the container name on success; pass it as a ref to enter, exec, or down. " +
 			containerRefHelp + " " +

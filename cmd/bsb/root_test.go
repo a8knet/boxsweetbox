@@ -417,6 +417,8 @@ func TestHelp(t *testing.T) {
 		"--devshell", "--recreate", "configuration revision", "only its devShell is used by default",
 		"Additional dirs are plain mounts", "container name on success", "across all bsb boxes",
 		"up <box> <project> [extra-dir...]", "never defaults to the current directory",
+		":ro or :rw", "project defaults to rw and extra dirs to ro",
+		"canonical project path without its mode suffix", "mount modes and other settings",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("up help missing %q:\n%s", want, out)
@@ -600,6 +602,16 @@ exit 99
 				t.Errorf("invalid template ran podman:\n%s", calls)
 			}
 		})
+	}
+}
+
+func TestUpDirCompletionRemainsDefault(t *testing.T) {
+	upCmd := findSub(t, newRootCmd(), "up")
+	for _, toComplete := range []string{"/tmp", "/tmp:", "/tmp:ro"} {
+		comps, directive := upCmd.ValidArgsFunction(upCmd, []string{"box"}, toComplete)
+		if len(comps) != 0 || directive != cobra.ShellCompDirectiveDefault {
+			t.Errorf("completion for %q = %v, %v; want default file completion", toComplete, comps, directive)
+		}
 	}
 }
 

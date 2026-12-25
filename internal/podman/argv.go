@@ -129,12 +129,13 @@ func ExecArgs(name string, interactive, tty bool, command []string) []string {
 }
 
 // Mounts builds the -v arguments: read-only binds, read-write binds, optional
-// rw binds and optional ro binds (only when they exist) and the project dirs.
-// Entries use the native podman volume syntax src[:dst] (dst defaults to
-// src); the source is resolved to its realpath, the mode comes from the
-// list, so each mount is emitted as realpath(src):dst:opts. Read-write binds
-// whose source is missing are created when createMissing is set.
-func Mounts(ro, rw, try, tryRO, projects []string, createMissing bool) ([]string, error) {
+// rw binds and optional ro binds (only when they exist) and the project mounts.
+// Spec entries use native podman volume syntax src[:dst], with the source
+// resolved to its realpath. Project entries are canonical meta.Mount values
+// and use their source as both source and destination with their own mode.
+// Read-write spec binds whose source is missing are created when createMissing
+// is set; resolved project dirs already exist.
+func Mounts(ro, rw, try, tryRO []string, projects []meta.Mount, createMissing bool) ([]string, error) {
 	var mounts []string
 	add := func(opts, entry string) {
 		src, dst, _ := strings.Cut(entry, ":")
@@ -174,8 +175,8 @@ func Mounts(ro, rw, try, tryRO, projects []string, createMissing bool) ([]string
 			add("ro", entry)
 		}
 	}
-	for _, entry := range projects {
-		add("rw", entry)
+	for _, project := range projects {
+		mounts = append(mounts, project.Src+":"+project.Src+":"+project.Mode)
 	}
 	return mounts, nil
 }

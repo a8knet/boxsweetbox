@@ -332,6 +332,178 @@ func TestRunExecWithRunner(t *testing.T) {
 	}
 }
 
+func TestParseUpDir(t *testing.T) {
+	cases := []struct {
+		name        string
+		arg         string
+		defaultMode string
+		wantPath    string
+		wantMode    string
+	}{
+		{name: "primary default", arg: "/project", defaultMode: "rw", wantPath: "/project", wantMode: "rw"},
+		{name: "extra default", arg: "/reference", defaultMode: "ro", wantPath: "/reference", wantMode: "ro"},
+		{name: "explicit ro", arg: "/project:ro", defaultMode: "rw", wantPath: "/project", wantMode: "ro"},
+		{name: "explicit rw", arg: "/reference:rw", defaultMode: "ro", wantPath: "/reference", wantMode: "rw"},
+		{
+			name: "other colon is literal", arg: "/tmp/reference:old", defaultMode: "ro",
+			wantPath: "/tmp/reference:old", wantMode: "ro",
+		},
+		{
+			name: "unknown suffix is literal", arg: "/tmp/reference:rx", defaultMode: "ro",
+			wantPath: "/tmp/reference:rx", wantMode: "ro",
+		},
+		{
+			name: "only trailing suffix", arg: "/tmp/reference:ro:rw", defaultMode: "ro",
+			wantPath: "/tmp/reference:ro", wantMode: "rw",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path, mode := parseUpDir(tc.arg, tc.defaultMode)
+			if path != tc.wantPath || mode != tc.wantMode {
+				t.Errorf("parseUpDir(%q, %q) = %q, %q; want %q, %q", tc.arg, tc.defaultMode, path, mode, tc.wantPath, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestResolveUpDirs(t *testing.T) {
+	primary := naming.Realpath(t.TempDir())
+	extra := naming.Realpath(t.TempDir())
+	expectedName, _, _, err := naming.Resolve("vibe", []string{primary, extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProjects := naming.SortUnique([]string{primary, extra})
+	cases := []struct {
+		name      string
+		args      []string
+		wantModes map[string]string
+	}{
+		{
+			name:      "defaults",
+			args:      []string{primary, extra},
+			wantModes: map[string]string{primary: "rw", extra: "ro"},
+		},
+		{
+			name:      "explicit overrides",
+			args:      []string{primary + ":ro", extra + ":rw"},
+			wantModes: map[string]string{primary: "ro", extra: "rw"},
+		},
+		{
+			name:      "duplicate keeps first mode",
+			args:      []string{primary, extra, extra + ":rw"},
+			wantModes: map[string]string{primary: "rw", extra: "ro"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := resolveUpDirs("vibe", tc.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.name != expectedName {
+				t.Errorf("name = %q, want suffix-independent name %q", resolved.name, expectedName)
+			}
+			if resolved.project != primary {
+				t.Errorf("project = %q, want %q", resolved.project, primary)
+			}
+			if !slices.Equal(resolved.projects, wantProjects) {
+				t.Errorf("projects = %q, want %q", resolved.projects, wantProjects)
+			}
+			if want := []string{primary, extra}; !slices.Equal(resolved.ordered, want) {
+				t.Errorf("ordered = %q, want %q", resolved.ordered, want)
+			}
+			gotModes := make(map[string]string, len(resolved.mounts))
+			for _, mount := range resolved.mounts {
+				gotModes[mount.Src] = mount.Mode
+			}
+			if !reflect.DeepEqual(gotModes, tc.wantModes) {
+				t.Errorf("mount modes = %v, want %v", gotModes, tc.wantModes)
+			}
+		})
+	}
+}
+
+func TestRunUpDirModes(t *testing.T) {
+	primary := naming.Realpath(t.TempDir())
+	extra := naming.Realpath(t.TempDir())
+	expectedName, _, _, err := naming.Resolve("vibe", []string{primary, extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name      string
+		args      []string
+		wantModes map[string]string
+	}{
+		{
+			name: "defaults", args: []string{primary, extra},
+			wantModes: map[string]string{primary: "rw", extra: "ro"},
+		},
+		{
+			name: "overrides", args: []string{primary + ":ro", extra + ":rw"},
+			wantModes: map[string]string{primary: "ro", extra: "rw"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			var configuration upConfiguration
+			missing := exec.Command("sh", "-c", "exit 1").Run()
+			r := &runner{
+				dryRun: dryRunLive,
+				out:    &out,
+				revisionFn: func(c upConfiguration) (string, error) {
+					configuration = c
+					return "test-revision", nil
+				},
+				queryFn: func(args ...string) (string, error) {
+					if len(args) > 0 && args[0] == "image" {
+						return "image", nil
+					}
+					if len(args) > 1 && args[0] == "container" && args[1] == "exists" {
+						return "", missing
+					}
+					t.Fatalf("unexpected podman query: %v", args)
+					return "", nil
+				},
+			}
+			code := runUpWithRunner(
+				r,
+				prog,
+				"vibe",
+				spec.Spec{Image: "localhost/test:latest"},
+				tc.args,
+				nil,
+				nil,
+				nil,
+				nil,
+			)
+			if code != 0 {
+				t.Fatalf("runUp() code = %d, want 0; output:\n%s", code, out.String())
+			}
+			gotModes := make(map[string]string, len(configuration.Meta.Mounts))
+			for _, mount := range configuration.Meta.Mounts {
+				gotModes[mount.Src] = mount.Mode
+				mountArg := mount.Src + ":" + mount.Src + ":" + mount.Mode
+				if !slices.Contains(configuration.Mounts, mountArg) || !strings.Contains(out.String(), mountArg) {
+					t.Errorf("mount %q missing from configuration or output", mountArg)
+				}
+			}
+			if !reflect.DeepEqual(gotModes, tc.wantModes) {
+				t.Errorf("meta mount modes = %v, want %v", gotModes, tc.wantModes)
+			}
+			if want := []string{primary, extra}; !slices.Equal(configuration.Dirs, want) {
+				t.Errorf("revision dirs = %q, want %q", configuration.Dirs, want)
+			}
+			if !strings.Contains(out.String(), "--name "+expectedName) {
+				t.Errorf("output has wrong container name:\n%s", out.String())
+			}
+		})
+	}
+}
+
 func TestRunUpContainerState(t *testing.T) {
 	project := t.TempDir()
 	name, _, _, err := naming.Resolve("vibe", []string{project})
