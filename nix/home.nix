@@ -54,50 +54,6 @@ let
       )
     );
 
-  mountType = lib.types.submodule (
-    { config, ... }:
-    {
-      options = {
-        src = lib.mkOption {
-          type = lib.types.str;
-          description = "Host source path.";
-        };
-        dst = lib.mkOption {
-          type = lib.types.str;
-          default = config.src;
-          description = "Container destination path; defaults to src.";
-        };
-        mode = lib.mkOption {
-          type = lib.types.enum [
-            "ro"
-            "rw"
-          ];
-          default = "ro";
-          description = "Mount mode.";
-        };
-        required = lib.mkOption {
-          type = lib.types.bool;
-          default = false;
-          description = "Always request this mount; required RW sources may be created when permitted.";
-        };
-      };
-    }
-  );
-
-  normalizeMount =
-    mount:
-    if builtins.isString mount then
-      {
-        src = mount;
-        dst = mount;
-        mode = "ro";
-        required = false;
-      }
-    else
-      mount;
-
-  renderMount = mount: if mount.dst == mount.src then mount.src else "${mount.src}:${mount.dst}";
-
   sharedEnvs = [
     "PATH"
     "HOME"
@@ -121,13 +77,6 @@ let
       gid = toString config.bsb.gid;
       userName = config.home.username;
       homeDirectory = config.home.homeDirectory;
-
-      structuredMounts = map normalizeMount box.mounts;
-      mountsFor =
-        mode: required:
-        map renderMount (
-          lib.filter (mount: mount.mode == mode && mount.required == required) structuredMounts
-        );
 
       sandboxTools = pkgs.buildEnv {
         name = "bsb-${name}-tools";
@@ -184,12 +133,12 @@ let
       # used by --package to resolve bare attr names and by --devshell to
       # override nixpkgs inputs of selected project flakes at launch time
       nixpkgsPath = pkgs.path;
-      mountsRO = box.roBinds ++ mountsFor "ro" true;
-      mountsRW = sharedBinds homeDirectory ++ box.binds ++ mountsFor "rw" true;
+      mountsRO = box.roBinds;
+      mountsRW = sharedBinds homeDirectory ++ box.binds;
       # implicit program binds use try semantics: mounted only when they
       # exist on the host, never created (mountsRW sources would be mkdir'd)
-      mountsTry = implicitBinds homeDirectory box ++ box.tryBinds ++ mountsFor "rw" false;
-      mountsTryRO = box.tryRoBinds ++ mountsFor "ro" false;
+      mountsTry = implicitBinds homeDirectory box ++ box.tryBinds;
+      mountsTryRO = box.tryRoBinds;
       envPass = sharedEnvs;
       envPrefixes = box.envPrefixes;
       # empty string: the Go side skips a missing env file
@@ -235,18 +184,6 @@ let
           type = lib.types.nullOr lib.types.str;
           default = null;
           description = "Env file whose KEY=VALUE entries are passed into the box; unset means none.";
-        };
-        mounts = lib.mkOption {
-          type = lib.types.listOf (lib.types.either lib.types.str mountType);
-          default = [ ];
-          description = ''
-            Structured host mounts. A string is shorthand for a read-only
-            mount with identical source and destination and required = false.
-            Objects require src and default dst to src, mode to ro, and
-            required to false. Required read-write sources may be created.
-            Mounts with required = false are mounted only when they exist
-            and are never created.
-          '';
         };
         binds = lib.mkOption {
           type = lib.types.listOf lib.types.str;
