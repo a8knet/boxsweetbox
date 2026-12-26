@@ -15,44 +15,10 @@ let
     "${homeDirectory}/.local/state/nix"
   ];
 
-  programBinds = {
-    fish = homeDirectory: [
-      "${homeDirectory}/.config/fish"
-      "${homeDirectory}/.local/share/fish"
-      "${homeDirectory}/.cache/fish"
-    ];
-    bash = homeDirectory: [
-      "${homeDirectory}/.bashrc"
-      "${homeDirectory}/.bash_profile"
-      "${homeDirectory}/.config/bash"
-      "${homeDirectory}/.local/share/bash"
-    ];
-    mc = homeDirectory: [
-      "${homeDirectory}/.config/mc"
-      "${homeDirectory}/.local/share/mc"
-    ];
-    git = homeDirectory: [ "${homeDirectory}/.config/git" ];
-    beads = homeDirectory: [ "${homeDirectory}/.config/bd" ];
-  };
-
   shellPackageFor = box: if box.shell == null then config.bsb.shell else box.shell;
 
   packagesFor =
     box: lib.unique (config.bsb.defaultPackages ++ box.packages ++ [ (shellPackageFor box) ]);
-
-  # config/state dirs bind-mounted read-write when the program is in the
-  # box's tool set, including the selected shell package. Matching is by the
-  # pname of the reference package, not by identity or attr name: pkgs.bash's
-  # pname is "bash-interactive" (attr name would never match), and pinned
-  # revs from other nixpkgs instances share the pname but not the
-  # derivation (identity would never match them).
-  implicitBinds =
-    homeDirectory: box:
-    lib.concatMap (prog: programBinds.${prog} homeDirectory) (
-      lib.filter (prog: lib.any (p: (p.pname or "") == pkgs.${prog}.pname) (packagesFor box)) (
-        lib.attrNames programBinds
-      )
-    );
 
   sharedEnvs = [
     "PATH"
@@ -133,12 +99,12 @@ let
       # used by --package to resolve bare attr names and by --devshell to
       # override nixpkgs inputs of selected project flakes at launch time
       nixpkgsPath = pkgs.path;
-      mountsRO = box.roBinds;
-      mountsRW = sharedBinds homeDirectory ++ box.binds;
-      # implicit program binds use try semantics: mounted only when they
-      # exist on the host, never created (mountsRW sources would be mkdir'd)
-      mountsTry = implicitBinds homeDirectory box ++ box.tryBinds;
-      mountsTryRO = box.tryRoBinds;
+      mountsRO = config.bsb.defaultRoBinds ++ box.roBinds;
+      mountsRW = sharedBinds homeDirectory ++ config.bsb.defaultBinds ++ box.binds;
+      # try binds are mounted only when they exist, never created
+      # (mountsRW sources would be mkdir'd)
+      mountsTry = config.bsb.defaultTryBinds ++ box.tryBinds;
+      mountsTryRO = config.bsb.defaultTryRoBinds ++ box.tryRoBinds;
       envPass = sharedEnvs;
       envPrefixes = box.envPrefixes;
       # empty string: the Go side skips a missing env file
@@ -188,7 +154,7 @@ let
         binds = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [ ];
-          description = "Extra host directories bind-mounted read-write into the box. Config dirs of programs listed in packages are bound automatically.";
+          description = "Extra host directories bind-mounted read-write into the box.";
         };
         tryBinds = lib.mkOption {
           type = lib.types.listOf lib.types.str;
@@ -270,6 +236,26 @@ in
         set as a normal definition: define this option to add more packages
         (lists concatenate), or use lib.mkForce to reset the list.
       '';
+    };
+    defaultBinds = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Host directories bind-mounted read-write into every box, before box.binds.";
+    };
+    defaultTryBinds = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Host directories bind-mounted read-write into every box only when they exist, before box.tryBinds.";
+    };
+    defaultRoBinds = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Files/directories bind-mounted read-only into every box, before box.roBinds.";
+    };
+    defaultTryRoBinds = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Files/directories bind-mounted read-only into every box only when they exist, before box.tryRoBinds.";
     };
     package = lib.mkOption {
       type = lib.types.package;

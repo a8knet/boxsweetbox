@@ -94,21 +94,25 @@ let
   resetPkgs =
     (evalWith { bsb.defaultPackages = lib.mkForce [ pkgs.hello ]; }).config.bsb.defaultPackages;
   pn = ps: map (p: p.pname or "") ps;
-  # simulates a pinned rev from another nixpkgs instance: same pname,
-  # different derivation (exact-identity matching would miss it)
-  foreignBeads = pkgs.beads.overrideAttrs (old: {
-    version = "0.0-foreign";
-    # version bump is only a lever for a different derivation; the source
-    # is intentionally untouched
-    __intentionallyOverridingVersion = true;
-  });
-  foreignSpec =
+  explicitBoxes =
     (evalWith {
-      bsb.boxes.foreign-box = {
-        packages = [ foreignBeads ];
+      bsb.defaultBinds = [ "/tmp/default-rw" ];
+      bsb.defaultTryBinds = [ "/tmp/default-try-rw" ];
+      bsb.defaultRoBinds = [ "/tmp/default-ro" ];
+      bsb.defaultTryRoBinds = [ "/tmp/default-try-ro" ];
+      bsb.boxes.explicit-box = {
+        packages = [ pkgs.fish ];
+        binds = [ "/tmp/rw" ];
+        tryBinds = [ "/tmp/try-rw" ];
+        tryRoBinds = [ "/tmp/try-ro" ];
+        roBinds = lib.mkForce [ "/tmp/ro" ];
       };
-    }).config.bsb.boxes.foreign-box.spec;
-  hasBeadBind = lib.any (b: lib.hasSuffix "/.config/bd" b);
+      bsb.boxes.defaults-only = {
+        roBinds = lib.mkForce [ ];
+      };
+    }).config.bsb.boxes;
+  explicitSpec = explicitBoxes.explicit-box.spec;
+  defaultsOnlySpec = explicitBoxes.defaults-only.spec;
   results = {
     packageIsDerivation = ok.config.bsb.package ? outPath;
     podmanImplied = ok.config.services.podman.enable;
@@ -134,12 +138,16 @@ let
     specEnvPrefixes = spec.envPrefixes;
     specEnvFile = spec.envFile;
     plainEnvFileEmpty = plainSpec.envFile == "";
-    fishBindImplicit = hasFishBind spec.mountsTry;
-    noFishBindWhenAbsent = !hasFishBind plainSpec.mountsTry;
-    bashBindsDefaultOn = hasBashBind plainSpec.mountsTry;
-    implicitNotInRW = !hasFishBind spec.mountsRW && !hasBashBind plainSpec.mountsRW;
-    foreignPnameMatch = hasBeadBind foreignSpec.mountsTry;
-    foreignNotIdentity = foreignBeads != pkgs.beads;
+    noImplicitFishBind = !hasFishBind spec.mountsTry;
+    noImplicitBashBinds = !hasBashBind plainSpec.mountsTry;
+    explicitMountsRO = explicitSpec.mountsRO;
+    explicitMountsRW = explicitSpec.mountsRW;
+    explicitMountsTry = explicitSpec.mountsTry;
+    explicitMountsTryRO = explicitSpec.mountsTryRO;
+    defaultsOnlyMountsRO = defaultsOnlySpec.mountsRO;
+    defaultsOnlyMountsRW = defaultsOnlySpec.mountsRW;
+    defaultsOnlyMountsTry = defaultsOnlySpec.mountsTry;
+    defaultsOnlyMountsTryRO = defaultsOnlySpec.mountsTryRO;
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
@@ -172,12 +180,36 @@ let
     specEnvPrefixes = [ "BSB_*" ];
     specEnvFile = "/run/secrets/box-env";
     plainEnvFileEmpty = true;
-    fishBindImplicit = true;
-    noFishBindWhenAbsent = true;
-    bashBindsDefaultOn = true;
-    implicitNotInRW = true;
-    foreignPnameMatch = true;
-    foreignNotIdentity = true;
+    noImplicitFishBind = true;
+    noImplicitBashBinds = true;
+    explicitMountsRO = [
+      "/tmp/default-ro"
+      "/tmp/ro"
+    ];
+    explicitMountsRW = [
+      "/home/user/.cache/nix"
+      "/home/user/.local/share/nix"
+      "/home/user/.local/state/nix"
+      "/tmp/default-rw"
+      "/tmp/rw"
+    ];
+    explicitMountsTry = [
+      "/tmp/default-try-rw"
+      "/tmp/try-rw"
+    ];
+    explicitMountsTryRO = [
+      "/tmp/default-try-ro"
+      "/tmp/try-ro"
+    ];
+    defaultsOnlyMountsRO = [ "/tmp/default-ro" ];
+    defaultsOnlyMountsRW = [
+      "/home/user/.cache/nix"
+      "/home/user/.local/share/nix"
+      "/home/user/.local/state/nix"
+      "/tmp/default-rw"
+    ];
+    defaultsOnlyMountsTry = [ "/tmp/default-try-rw" ];
+    defaultsOnlyMountsTryRO = [ "/tmp/default-try-ro" ];
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;
