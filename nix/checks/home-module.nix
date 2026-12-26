@@ -109,6 +109,46 @@ let
       };
     }).config.bsb.boxes.foreign-box.spec;
   hasBeadBind = lib.any (b: lib.hasSuffix "/.config/bd" b);
+  structuredSpec =
+    (evalWith {
+      bsb.defaultPackages = lib.mkForce [ ];
+      bsb.boxes.structured = {
+        shell = pkgs.hello;
+        roBinds = lib.mkForce [ "/tmp/legacy-ro" ];
+        binds = [ "/tmp/legacy-rw" ];
+        tryBinds = [ "/tmp/legacy-try-rw" ];
+        tryRoBinds = [ "/tmp/legacy-try-ro" ];
+        mounts = [
+          "/tmp/string-default"
+          {
+            src = "/tmp/attr-default";
+          }
+          {
+            src = "/tmp/rw";
+            mode = "rw";
+            required = true;
+          }
+          {
+            src = "/tmp/ro";
+            required = true;
+          }
+          {
+            src = "/tmp/try-rw";
+            dst = "/tmp/dst-rw";
+            mode = "rw";
+          }
+          {
+            src = "/tmp/try-ro";
+            dst = "/tmp/dst-ro";
+          }
+          {
+            src = "/tmp/rw-second";
+            mode = "rw";
+            required = true;
+          }
+        ];
+      };
+    }).config.bsb.boxes.structured.spec;
   results = {
     packageIsDerivation = ok.config.bsb.package ? outPath;
     podmanImplied = ok.config.services.podman.enable;
@@ -140,6 +180,10 @@ let
     implicitNotInRW = !hasFishBind spec.mountsRW && !hasBashBind plainSpec.mountsRW;
     foreignPnameMatch = hasBeadBind foreignSpec.mountsTry;
     foreignNotIdentity = foreignBeads != pkgs.beads;
+    structuredMountsRO = structuredSpec.mountsRO;
+    structuredMountsRW = structuredSpec.mountsRW;
+    structuredMountsTry = structuredSpec.mountsTry;
+    structuredMountsTryRO = structuredSpec.mountsTryRO;
     defaultUid = ok.config.bsb.uid;
     defaultGid = ok.config.bsb.gid;
     uidOverride = customUid;
@@ -178,6 +222,28 @@ let
     implicitNotInRW = true;
     foreignPnameMatch = true;
     foreignNotIdentity = true;
+    structuredMountsRO = [
+      "/tmp/legacy-ro"
+      "/tmp/ro"
+    ];
+    structuredMountsRW = [
+      "/home/user/.cache/nix"
+      "/home/user/.local/share/nix"
+      "/home/user/.local/state/nix"
+      "/tmp/legacy-rw"
+      "/tmp/rw"
+      "/tmp/rw-second"
+    ];
+    structuredMountsTry = [
+      "/tmp/legacy-try-rw"
+      "/tmp/try-rw:/tmp/dst-rw"
+    ];
+    structuredMountsTryRO = [
+      "/tmp/legacy-try-ro"
+      "/tmp/string-default"
+      "/tmp/attr-default"
+      "/tmp/try-ro:/tmp/dst-ro"
+    ];
     defaultUid = 1000;
     defaultGid = 100;
     uidOverride = 1001;
