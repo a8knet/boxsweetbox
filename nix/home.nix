@@ -116,6 +116,7 @@ let
         "--network"
         "pasta"
         "--cap-drop=ALL"
+        "--cap-add=SYS_CHROOT"
         "--security-opt"
         "no-new-privileges"
         "--pids-limit=4096"
