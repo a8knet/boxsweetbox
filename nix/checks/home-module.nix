@@ -135,7 +135,6 @@ let
     globalShellInherited = globalShellBoxes.inherit-shell.spec.shell;
     globalShellOverridden = globalShellBoxes.override-shell.spec.shell;
     specHasNoLabel = !(spec ? label);
-    specHasSysChroot = lib.elem "--cap-add=SYS_CHROOT" spec.containerFlags;
     specEnvPrefixes = spec.envPrefixes;
     specEnvFile = spec.envFile;
     plainEnvFileEmpty = plainSpec.envFile == "";
@@ -178,7 +177,6 @@ let
     globalShellInherited = lib.getExe pkgs.zsh;
     globalShellOverridden = lib.getExe pkgs.fish;
     specHasNoLabel = true;
-    specHasSysChroot = true;
     specEnvPrefixes = [ "BSB_*" ];
     specEnvFile = "/run/secrets/box-env";
     plainEnvFileEmpty = true;
