@@ -311,7 +311,7 @@ func (l *Launcher) waitSSH(ctx context.Context, instance Instance, process Proce
 	deadline := time.Now().Add(l.BootTimeout)
 	lastSSHStderr := ""
 	for {
-		config, configErr := l.sshConfig(instance, readinessCommand(instance), ExecOptions{})
+		config, configErr := l.sshConfig(instance, readinessCommand(instance), ExecOptions{LogLevel: "DEBUG1"})
 		if configErr != nil {
 			return configErr
 		}
@@ -516,6 +516,10 @@ func (l *Launcher) sshConfig(instance Instance, remote string, options ExecOptio
 	if err := ValidateSpec(instance.Spec); err != nil {
 		return ProcessConfig{}, fmt.Errorf("microvm: invalid instance state: %w", err)
 	}
+	logLevel := options.LogLevel
+	if logLevel == "" {
+		logLevel = "ERROR"
+	}
 	args := []string{
 		"-i", filepath.Join(instance.Dir, "id_ed25519"),
 		"-p", strconv.Itoa(instance.Port),
@@ -523,7 +527,7 @@ func (l *Launcher) sshConfig(instance Instance, remote string, options ExecOptio
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=" + filepath.Join(instance.Dir, "known_hosts"),
-		"-o", "LogLevel=ERROR",
+		"-o", "LogLevel=" + logLevel,
 		"-o", "ConnectTimeout=5",
 	}
 	if options.TTY {

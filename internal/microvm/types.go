@@ -71,9 +71,11 @@ type UpRequest struct {
 }
 
 // ExecOptions controls stdio and TTY allocation for an SSH command.
+// An empty LogLevel selects ERROR.
 type ExecOptions struct {
 	Interactive bool
 	TTY         bool
+	LogLevel    string
 }
 
 // ExitError preserves a remote command's exit status for the CLI boundary.

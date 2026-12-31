@@ -700,7 +700,8 @@ func TestUpTimeoutIncludesSSHStderr(t *testing.T) {
 	launcher.BootTimeout = 20 * time.Millisecond
 	executor.sshReadyErr = exec.Command("sh", "-c", "exit 255").Run()
 	executor.runHook = func(config ProcessConfig) {
-		if config.Name == "/ssh" && config.Stderr != nil {
+		if config.Name == "/ssh" && config.Stderr != nil &&
+			slices.Contains(config.Args, "LogLevel=DEBUG1") {
 			_, _ = config.Stderr.Write([]byte("Not allowed at this time\n"))
 		}
 	}
@@ -712,6 +713,18 @@ func TestUpTimeoutIncludesSSHStderr(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Up() error = %v, want text %q", err, want)
 		}
+	}
+}
+
+func TestSSHConfigDefaultLogLevel(t *testing.T) {
+	launcher, _, _ := newTestLauncher(t)
+	instance := Instance{Spec: testMicrovmSpec(), Dir: "/state", Port: 22222}
+	config, err := launcher.sshConfig(instance, "true", ExecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(config.Args, "LogLevel=ERROR") {
+		t.Fatalf("sshConfig() args = %q, want LogLevel=ERROR", config.Args)
 	}
 }
 
