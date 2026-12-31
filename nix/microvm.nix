@@ -12,8 +12,8 @@ let
   guestHome = "/home/${userName}";
   guestSSHDir = guestHome + "/.ssh";
   guest =
-    if !pkgs.stdenv.hostPlatform.isLinux then
-      throw "microvm backend requires a Linux host"
+    if pkgs.stdenv.hostPlatform.system != "x86_64-linux" then
+      throw "microvm backend requires x86_64-linux"
     else
       microvm.inputs.nixpkgs.lib.nixosSystem {
         system = pkgs.stdenv.hostPlatform.system;

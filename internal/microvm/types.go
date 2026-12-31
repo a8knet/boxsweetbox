@@ -1,4 +1,4 @@
-// Package microvm implements the Linux-only microvm box backend.
+// Package microvm implements the Linux/amd64-only microvm box backend.
 package microvm
 
 import (

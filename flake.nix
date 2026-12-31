@@ -10,11 +10,7 @@
   outputs =
     { nixpkgs, microvm, ... }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "aarch64-darwin"
-      ];
+      systems = [ "x86_64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
       homeModule = { ... }: {
         _module.args = { inherit microvm; };
