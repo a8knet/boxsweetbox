@@ -165,10 +165,10 @@ let
         };
         sandboxPath = "${sandboxTools}/bin";
         nixpkgsPath = pkgs.path;
-        mountsRO = config.bsb.defaultRoBinds ++ box.roBinds;
-        mountsRW = config.bsb.defaultBinds ++ box.binds;
-        mountsTry = config.bsb.defaultTryBinds ++ box.tryBinds;
-        mountsTryRO = config.bsb.defaultTryRoBinds ++ box.tryRoBinds;
+        mountsRO = box.roBinds;
+        mountsRW = box.binds;
+        mountsTry = box.tryBinds;
+        mountsTryRO = box.tryRoBinds;
         envPass = sharedEnvs;
         envPrefixes = box.envPrefixes;
         envFile = if box.envFile == null then "" else box.envFile;
@@ -269,6 +269,10 @@ let
   microvmRoots = lib.filter (root: root != null) (
     lib.mapAttrsToList (_: box: box.microvmGcRoot) enabledBoxes
   );
+  microvmMountAssertions = lib.mapAttrsToList (name: box: {
+    assertion = box.roBinds == [ ] && box.binds == [ ] && box.tryBinds == [ ] && box.tryRoBinds == [ ];
+    message = "bsb.boxes.${name}: microvm supports only the RO store and one RW workspace; additional mounts are not supported";
+  }) (lib.filterAttrs (_: box: box.backend == "microvm") enabledBoxes);
 
   # one specs dir with <name>.json per enabled box, injected into the package
   # build; null keeps the committed example spec in the standalone flake build
@@ -322,22 +326,22 @@ in
     defaultBinds = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Host directories bind-mounted read-write into every box, before box.binds.";
+      description = "Host directories bind-mounted read-write into every Podman box, before box.binds.";
     };
     defaultTryBinds = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Host directories bind-mounted read-write into every box only when they exist, before box.tryBinds.";
+      description = "Host directories bind-mounted read-write into every Podman box only when they exist, before box.tryBinds.";
     };
     defaultRoBinds = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Files/directories bind-mounted read-only into every box, before box.roBinds.";
+      description = "Files/directories bind-mounted read-only into every Podman box, before box.roBinds.";
     };
     defaultTryRoBinds = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Files/directories bind-mounted read-only into every box only when they exist, before box.tryRoBinds.";
+      description = "Files/directories bind-mounted read-only into every Podman box only when they exist, before box.tryRoBinds.";
     };
     package = lib.mkOption {
       type = lib.types.package;
@@ -402,6 +406,7 @@ in
         );
         message = "bsb.boxes: box names must match ^[a-z0-9][a-z0-9-]*$ and must not be \"all\", got: ${lib.concatStringsSep ", " (lib.attrNames config.bsb.boxes)}";
       }
-    ];
+    ]
+    ++ microvmMountAssertions;
   };
 }

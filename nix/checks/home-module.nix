@@ -87,13 +87,30 @@ let
       }).config.assertions;
   spec = ok.config.bsb.boxes.test-box.spec;
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
-  microvmEval = evalWith {
-    bsb.enable = true;
-    bsb.boxes.microvm-box = {
-      backend = "microvm";
-    };
+  mountDefaults = {
+    bsb.defaultBinds = [ "/tmp/default-rw" ];
+    bsb.defaultTryBinds = [ "/tmp/default-try-rw" ];
+    bsb.defaultRoBinds = [ "/tmp/default-ro" ];
+    bsb.defaultTryRoBinds = [ "/tmp/default-try-ro" ];
   };
+  microvmEval = evalWith (
+    lib.recursiveUpdate mountDefaults {
+      bsb.enable = true;
+      bsb.boxes.microvm-box = {
+        backend = "microvm";
+      };
+    }
+  );
   microvmBox = microvmEval.config.bsb.boxes.microvm-box;
+  microvmInvalidEval = evalWith (
+    lib.recursiveUpdate mountDefaults {
+      bsb.enable = true;
+      bsb.boxes.microvm-box = {
+        backend = "microvm";
+        binds = [ "/tmp/explicit-rw" ];
+      };
+    }
+  );
   globalShellBoxes =
     (evalWith {
       bsb.shell = pkgs.zsh;
@@ -158,6 +175,10 @@ let
       && microvmBox.spec.mountsRW == [ ]
       && microvmBox.spec.mountsTry == [ ]
       && microvmBox.spec.mountsTryRO == [ ];
+    microvmAssertionsPass = lib.all (a: a.assertion) microvmEval.config.assertions;
+    microvmExplicitMountsRejected = lib.any (
+      a: !a.assertion && lib.hasInfix "additional mounts are not supported" a.message
+    ) microvmInvalidEval.config.assertions;
     microvmPodmanDisabled = !microvmEval.config.services.podman.enable;
     microvmHomePackages = builtins.length microvmEval.config.home.packages == 2;
     specEnvPrefixes = spec.envPrefixes;
@@ -206,6 +227,8 @@ let
     microvmRunnerPresent = true;
     microvmGcRootPresent = true;
     microvmMountsEmpty = true;
+    microvmAssertionsPass = true;
+    microvmExplicitMountsRejected = true;
     microvmPodmanDisabled = true;
     microvmHomePackages = true;
     specEnvPrefixes = [ "BSB_*" ];
