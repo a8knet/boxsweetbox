@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,6 +36,7 @@ type Launcher struct {
 	Terminate       func(ProcessRef) error
 	Kill            func(ProcessRef) error
 	SocketReady     func(string) bool
+	PrepareMounts   func([]Mount) error
 }
 
 // New constructs a launcher with operating-system defaults.
@@ -60,6 +62,7 @@ func New(store *Store, executor Executor) (*Launcher, error) {
 		Terminate:       Terminate,
 		Kill:            Kill,
 		SocketReady:     isSocket,
+		PrepareMounts:   prepareMounts,
 	}, nil
 }
 
@@ -127,14 +130,28 @@ func (l *Launcher) Up(ctx context.Context, request UpRequest) (string, error) {
 	if err := ValidateSpec(request.Spec); err != nil {
 		return "", err
 	}
-	if request.Name == "" || request.Project == "" || request.Meta.Revision == "" {
+	if request.Name == "" || request.Project == "" || request.Meta.Revision == "" || len(request.Mounts) == 0 {
 		return "", errors.New("microvm: incomplete up request")
+	}
+	if err := validateMounts(request.Spec, request.Mounts); err != nil {
+		return "", err
+	}
+	projectMounted := false
+	for _, mount := range request.Mounts {
+		if mount.Target == request.Project {
+			projectMounted = true
+			break
+		}
+	}
+	if !projectMounted {
+		return "", errors.New("microvm: project has no realized mount")
 	}
 	if err := validateEnvironment(request.Env); err != nil {
 		return "", err
 	}
-	existing, err := l.Store.Load(request.Name)
-	if err == nil {
+	existing, loadErr := l.Store.Load(request.Name)
+	hasExisting := loadErr == nil
+	if hasExisting {
 		if !request.Recreate {
 			if err := ValidateSpec(existing.Spec); err != nil {
 				return "", fmt.Errorf("microvm: invalid instance state: %w", err)
@@ -146,13 +163,19 @@ func (l *Launcher) Up(ctx context.Context, request UpRequest) (string, error) {
 		if !request.Recreate && existing.Meta.Revision != request.Meta.Revision {
 			return "", fmt.Errorf("microvm: instance %s has a different configuration; rerun with --recreate", request.Name)
 		}
+	} else if !errors.Is(loadErr, ErrNotFound) {
+		return "", loadErr
+	}
+
+	plannedMounts := slices.Clone(request.Mounts)
+	if err := l.PrepareMounts(plannedMounts); err != nil {
+		return "", err
+	}
+	if hasExisting {
 		if err := l.stopInstance(ctx, existing); err != nil {
 			return "", err
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return "", err
 	}
-
 	initial := Instance{
 		Version: Version,
 		Name:    request.Name,
@@ -160,6 +183,7 @@ func (l *Launcher) Up(ctx context.Context, request UpRequest) (string, error) {
 		Project: request.Project,
 		Spec:    request.Spec,
 		Meta:    request.Meta,
+		Mounts:  plannedMounts,
 		Env:     request.Env,
 	}
 	if err := l.Store.Create(initial); err != nil {
@@ -214,16 +238,24 @@ func (l *Launcher) start(ctx context.Context, instance Instance) (Instance, erro
 		return instance, err
 	}
 
-	workspaceProcess, err := l.startLogged(l.daemonConfig(instance.Spec, dir, workspaceSocket, instance.Project, false), dir, "workspace")
-	if err != nil {
-		return instance, err
+	for i := range instance.Mounts {
+		mount := &instance.Mounts[i]
+		socket := mountSocket(mount.Tag)
+		process, err := l.startLogged(l.daemonConfig(instance.Spec, dir, socket, mount.Source, mount.Mode == "ro"), dir, mount.Tag)
+		if err != nil {
+			return instance, err
+		}
+		mount.Process = NewProcessRef(process.PID())
+		if err := l.Store.Save(instance); err != nil {
+			return instance, err
+		}
+		if err := l.waitSocket(ctx, filepath.Join(dir, socket), process); err != nil {
+			return instance, err
+		}
 	}
-	instance.Workspace = NewProcessRef(workspaceProcess.PID())
-	if err := l.Store.Save(instance); err != nil {
-		return instance, err
-	}
-	if err := l.waitSocket(ctx, filepath.Join(dir, workspaceSocket), workspaceProcess); err != nil {
-		return instance, err
+	mountsPath := filepath.Join(dir, "mounts")
+	if err := writeMountFile(mountsPath, instance.Mounts); err != nil {
+		return instance, fmt.Errorf("microvm: write mount credential: %w", err)
 	}
 
 	port, err := l.AllocatePort()
@@ -237,7 +269,7 @@ func (l *Launcher) start(ctx context.Context, instance Instance) (Instance, erro
 
 	runnerProcess, err := l.startLogged(ProcessConfig{
 		Name: instance.Spec.Microvm.Runner,
-		Args: runtimeArgs(instance, publicKey, environmentPath),
+		Args: runtimeArgs(instance, publicKey, environmentPath, mountsPath),
 		Dir:  dir,
 	}, dir, "runner")
 	if err != nil {
@@ -268,16 +300,22 @@ func (l *Launcher) daemonConfig(s spec.Spec, dir, socket, source string, readOnl
 	return ProcessConfig{Name: s.Microvm.Virtiofsd, Args: args, Dir: dir}
 }
 
-func runtimeArgs(instance Instance, publicKey, environmentPath string) []string {
+func runtimeArgs(instance Instance, publicKey, environmentPath, mountsPath string) []string {
 	port := strconv.Itoa(instance.Port)
-	return []string{
-		"-chardev", "socket,id=" + workspaceTag + ",path=" + workspaceSocket,
-		"-device", "vhost-user-fs-pci,chardev=" + workspaceTag + ",tag=" + workspaceTag,
-		"-netdev", "user,id=" + networkID + ",hostfwd=tcp:127.0.0.1:" + port + "-:22",
-		"-device", "virtio-net-pci,netdev=" + networkID + ",mac=" + networkMAC,
-		"-fw_cfg", "name=opt/io.systemd.credentials/" + sshCredential + ",file=" + publicKey,
-		"-fw_cfg", "name=opt/io.systemd.credentials/" + envCredential + ",file=" + environmentPath,
+	var args []string
+	for _, mount := range instance.Mounts {
+		args = append(args,
+			"-chardev", "socket,id="+mount.Tag+",path="+mountSocket(mount.Tag),
+			"-device", "vhost-user-fs-pci,chardev="+mount.Tag+",tag="+mount.Tag,
+		)
 	}
+	return append(args,
+		"-netdev", "user,id="+networkID+",hostfwd=tcp:127.0.0.1:"+port+"-:22",
+		"-device", "virtio-net-pci,netdev="+networkID+",mac="+networkMAC,
+		"-fw_cfg", "name=opt/io.systemd.credentials/"+sshCredential+",file="+publicKey,
+		"-fw_cfg", "name=opt/io.systemd.credentials/"+envCredential+",file="+environmentPath,
+		"-fw_cfg", "name=opt/io.systemd.credentials/"+mountCredential+",file="+mountsPath,
+	)
 }
 
 func (l *Launcher) waitSocket(ctx context.Context, path string, process Process) error {
@@ -344,7 +382,7 @@ func (l *Launcher) waitSSH(ctx context.Context, instance Instance, process Proce
 			if probeErr == nil && errors.As(err, &exitErr) {
 				code := exitErr.ExitCode()
 				if code > 0 && code != 255 {
-					readinessErr := fmt.Errorf("microvm: timeout waiting for SSH readiness (workspace must be writable and /nix/store readable): %w", err)
+					readinessErr := fmt.Errorf("microvm: timeout waiting for SSH readiness (declared mounts must have their configured modes and /nix/store must be readable): %w", err)
 					return withSSHStderr(readinessErr, lastSSHStderr)
 				}
 			}
@@ -370,7 +408,21 @@ func (l *Launcher) Down(ctx context.Context, ref string) error {
 
 // Running reports whether all processes recorded for an instance are alive.
 func (l *Launcher) Running(instance Instance) bool {
-	return l.Alive(instance.Runner) && l.Alive(instance.Workspace) && l.Alive(instance.Store)
+	if !l.Alive(instance.Runner) || !l.Alive(instance.Store) {
+		return false
+	}
+	if len(instance.Mounts) == 0 && instance.Workspace.PID == 0 {
+		return false
+	}
+	if instance.Workspace.PID != 0 && !l.Alive(instance.Workspace) {
+		return false
+	}
+	for _, mount := range instance.Mounts {
+		if !l.Alive(mount.Process) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Launcher) stopInstance(ctx context.Context, instance Instance) error {
@@ -387,7 +439,12 @@ func (l *Launcher) stopInstance(ctx context.Context, instance Instance) error {
 		})
 		cancel()
 	}
-	for _, ref := range []ProcessRef{instance.Runner, instance.Workspace, instance.Store} {
+	refs := []ProcessRef{instance.Runner}
+	for i := len(instance.Mounts) - 1; i >= 0; i-- {
+		refs = append(refs, instance.Mounts[i].Process)
+	}
+	refs = append(refs, instance.Workspace, instance.Store)
+	for _, ref := range refs {
 		if err := l.stopRef(ref); err != nil {
 			errs = append(errs, err)
 		}
@@ -551,17 +608,17 @@ func (l *Launcher) sshConfig(instance Instance, remote string, options ExecOptio
 	return config, nil
 }
 
-func guestWorkspace(instance Instance) string {
-	if instance.Spec.Microvm == nil {
-		return ""
+func guestProject(instance Instance) string {
+	if len(instance.Mounts) == 0 && instance.Spec.Microvm != nil && instance.Spec.Microvm.Workspace != "" {
+		return instance.Spec.Microvm.Workspace
 	}
-	return instance.Spec.Microvm.Workspace
+	return instance.Project
 }
 
 func remoteCommand(instance Instance, argv []string) string {
 	var command strings.Builder
 	command.WriteString("cd ")
-	command.WriteString(shellQuote(guestWorkspace(instance)))
+	command.WriteString(shellQuote(guestProject(instance)))
 	command.WriteString(" && exec ")
 	command.WriteString(guestSystemPath)
 	command.WriteString("/env")
@@ -572,8 +629,32 @@ func remoteCommand(instance Instance, argv []string) string {
 	return command.String()
 }
 
+func readinessScript(mounts []Mount) string {
+	var script strings.Builder
+	script.WriteString(`check_mount() {
+  target=$1
+  mode=$2
+  options=$(findmnt -n -o OPTIONS --mountpoint "$target") || return 1
+  if [ "$mode" = ro ]; then
+    case ",$options," in *,ro,*) return 0 ;; *) return 1 ;; esac
+  fi
+  case ",$options," in *,ro,*) return 1 ;; esac
+  test -w "$target"
+}
+test -r /nix/store`)
+	for _, mount := range mounts {
+		script.WriteString(" && check_mount ")
+		script.WriteString(shellQuote(mount.Target))
+		script.WriteByte(' ')
+		script.WriteString(shellQuote(mount.Mode))
+	}
+	return script.String()
+}
+
 func readinessCommand(instance Instance) string {
-	return remoteCommand(instance, []string{
-		"/bin/sh", "-c", `test -w "$1" && test -r /nix/store`, "sh", guestWorkspace(instance),
-	})
+	mounts := instance.Mounts
+	if len(mounts) == 0 && instance.Spec.Microvm != nil && instance.Spec.Microvm.Workspace != "" {
+		mounts = []Mount{{Target: instance.Spec.Microvm.Workspace, Mode: "rw"}}
+	}
+	return remoteCommand(instance, []string{"/bin/sh", "-c", readinessScript(mounts)})
 }

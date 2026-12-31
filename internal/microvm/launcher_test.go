@@ -46,6 +46,7 @@ type fakeExecutor struct {
 	cancelErr     error
 	sshProbeErr   error
 	sshProbeBlock bool
+	failStartAt   int
 	runHook       func(ProcessConfig)
 }
 
@@ -64,10 +65,13 @@ func signalKillError(t *testing.T) error {
 }
 
 func (f *fakeExecutor) Start(config ProcessConfig) (Process, error) {
+	f.starts = append(f.starts, config)
+	if f.failStartAt == len(f.starts) {
+		return nil, errors.New("injected start failure")
+	}
 	f.nextPID++
 	process := &fakeProcess{pid: f.nextPID, done: make(chan error, 1), executor: f}
 	f.alive[process.pid] = true
-	f.starts = append(f.starts, config)
 	return process, nil
 }
 
@@ -128,6 +132,7 @@ func newTestLauncher(t *testing.T) (*Launcher, *fakeExecutor, *Store) {
 	launcher.ShutdownTimeout = time.Millisecond
 	launcher.AllocatePort = func() (int, error) { return 22222, nil }
 	launcher.SocketReady = func(string) bool { return true }
+	launcher.PrepareMounts = func([]Mount) error { return nil }
 	launcher.Alive = func(ref ProcessRef) bool { return executor.alive[ref.PID] }
 	launcher.Terminate = func(ref ProcessRef) error {
 		executor.terminated = append(executor.terminated, ref.PID)
@@ -149,6 +154,7 @@ func testUpRequest(revision string) UpRequest {
 		Name:    "bsb-demo-work-deadbeef",
 		Project: "/work",
 		Spec:    s,
+		Mounts:  []Mount{{Source: "/work", Target: "/work", Mode: "rw", Tag: "bsbmount0"}},
 		Meta: meta.Meta{
 			Version:  meta.Version,
 			Project:  "/work",
@@ -161,15 +167,25 @@ func testUpRequest(revision string) UpRequest {
 }
 
 func TestRuntimeArgs(t *testing.T) {
-	instance := Instance{Port: 22222, Spec: testMicrovmSpec()}
-	got := runtimeArgs(instance, "/state/id_ed25519.pub", "/state/environment")
+	instance := Instance{
+		Port: 22222,
+		Spec: testMicrovmSpec(),
+		Mounts: []Mount{
+			{Source: "/work", Target: "/work", Mode: "rw", Tag: "bsbmount0"},
+			{Source: "/shared", Target: "/mnt/shared", Mode: "ro", Tag: "bsbmount1"},
+		},
+	}
+	got := runtimeArgs(instance, "/state/id_ed25519.pub", "/state/environment", "/state/mounts")
 	want := []string{
-		"-chardev", "socket,id=bsbworkspace,path=workspace.sock",
-		"-device", "vhost-user-fs-pci,chardev=bsbworkspace,tag=bsbworkspace",
+		"-chardev", "socket,id=bsbmount0,path=bsbmount0.sock",
+		"-device", "vhost-user-fs-pci,chardev=bsbmount0,tag=bsbmount0",
+		"-chardev", "socket,id=bsbmount1,path=bsbmount1.sock",
+		"-device", "vhost-user-fs-pci,chardev=bsbmount1,tag=bsbmount1",
 		"-netdev", "user,id=bsbnet,hostfwd=tcp:127.0.0.1:22222-:22",
 		"-device", "virtio-net-pci,netdev=bsbnet,mac=52:54:00:12:34:56",
 		"-fw_cfg", "name=opt/io.systemd.credentials/bsb_ssh_pub,file=/state/id_ed25519.pub",
 		"-fw_cfg", "name=opt/io.systemd.credentials/bsb_env,file=/state/environment",
+		"-fw_cfg", "name=opt/io.systemd.credentials/bsb_mounts,file=/state/mounts",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("runtimeArgs() = %q, want %q", got, want)
@@ -193,10 +209,10 @@ func TestUpStartsProcessesAndPersistsState(t *testing.T) {
 		t.Error("store daemon is not read-only")
 	}
 	if slices.Contains(executor.starts[1].Args, "--readonly") {
-		t.Error("workspace daemon is read-only")
+		t.Error("project daemon is read-only")
 	}
 	runnerArgs := strings.Join(executor.starts[2].Args, " ")
-	for _, want := range []string{"bsb_ssh_pub", "bsb_env"} {
+	for _, want := range []string{"bsb_ssh_pub", "bsb_env", "bsb_mounts"} {
 		if !strings.Contains(runnerArgs, want) {
 			t.Errorf("runner args missing %s credential: %s", want, runnerArgs)
 		}
@@ -205,7 +221,7 @@ func TestUpStartsProcessesAndPersistsState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if instance.Port != 22222 || instance.Runner.PID == 0 || instance.Store.PID == 0 || instance.Workspace.PID == 0 {
+	if instance.Port != 22222 || instance.Runner.PID == 0 || instance.Store.PID == 0 || len(instance.Mounts) != 1 || instance.Mounts[0].Process.PID == 0 {
 		t.Fatalf("stored instance = %+v", instance)
 	}
 	info, err := os.Stat(filepath.Join(instance.Dir, "instance.json"))
@@ -229,6 +245,126 @@ func TestUpStartsProcessesAndPersistsState(t *testing.T) {
 	}
 	if environmentInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("environment mode = %o, want 600", environmentInfo.Mode().Perm())
+	}
+}
+
+func TestUpAdditionalMountsLifecycle(t *testing.T) {
+	launcher, executor, store := newTestLauncher(t)
+	request := testUpRequest("rev1")
+	request.Mounts = append(request.Mounts, Mount{Source: "/shared", Target: "/mnt/shared", Mode: "ro", Tag: "bsbmount1"})
+	name, err := launcher.Up(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(executor.starts) != 4 {
+		t.Fatalf("Start() calls = %d, want 4", len(executor.starts))
+	}
+	if slices.Contains(executor.starts[1].Args, "--readonly") {
+		t.Error("RW project daemon is read-only")
+	}
+	for _, want := range []string{"--readonly", "--shared-dir=/shared", "bsbmount1.sock"} {
+		if !slices.Contains(executor.starts[2].Args, want) && !strings.Contains(strings.Join(executor.starts[2].Args, " "), want) {
+			t.Errorf("RO mount daemon args missing %q: %q", want, executor.starts[2].Args)
+		}
+	}
+	runnerArgs := strings.Join(executor.starts[3].Args, " ")
+	for _, want := range []string{"chardev=bsbmount0", "chardev=bsbmount1", "bsb_mounts"} {
+		if !strings.Contains(runnerArgs, want) {
+			t.Errorf("runner args missing %q: %s", want, runnerArgs)
+		}
+	}
+	instance, err := store.Load(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instance.Mounts) != 2 || instance.Mounts[0].Process.PID == 0 || instance.Mounts[1].Process.PID == 0 {
+		t.Fatalf("stored mounts = %+v, want two live process refs", instance.Mounts)
+	}
+	mountsPath := filepath.Join(instance.Dir, "mounts")
+	contents, err := os.ReadFile(mountsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContents := "bsbmount0\t/work\trw\nbsbmount1\t/mnt/shared\tro\n"
+	if string(contents) != wantContents {
+		t.Fatalf("mount credential = %q, want %q", contents, wantContents)
+	}
+	info, err := os.Stat(mountsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mount credential mode = %o, want 600", info.Mode().Perm())
+	}
+	if err := launcher.Down(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+	wantTerminated := []int{instance.Runner.PID, instance.Mounts[1].Process.PID, instance.Mounts[0].Process.PID, instance.Store.PID}
+	if !slices.Equal(executor.terminated, wantTerminated) {
+		t.Fatalf("termination order = %v, want %v", executor.terminated, wantTerminated)
+	}
+}
+
+func TestUpFailureCleansAdditionalMounts(t *testing.T) {
+	launcher, executor, store := newTestLauncher(t)
+	request := testUpRequest("rev1")
+	request.Mounts = append(request.Mounts, Mount{Source: "/shared", Target: "/mnt/shared", Mode: "ro", Tag: "bsbmount1"})
+	executor.failStartAt = 4
+	if _, err := launcher.Up(context.Background(), request); err == nil || !strings.Contains(err.Error(), "injected start failure") {
+		t.Fatalf("Up() error = %v, want injected start failure", err)
+	}
+	if _, err := store.Load(request.Name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("state remains after failure: %v", err)
+	}
+	for pid, alive := range executor.alive {
+		if alive {
+			t.Errorf("process %d remains alive after failure", pid)
+		}
+	}
+	if len(executor.terminated) != 3 {
+		t.Fatalf("Terminate() calls = %d, want store and two mount daemons", len(executor.terminated))
+	}
+}
+
+func TestUpPrepareFailurePreservesExisting(t *testing.T) {
+	launcher, executor, store := newTestLauncher(t)
+	prepareCalls := 0
+	launcher.PrepareMounts = func([]Mount) error {
+		prepareCalls++
+		return nil
+	}
+	request := testUpRequest("rev1")
+	if _, err := launcher.Up(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := launcher.Up(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if prepareCalls != 1 {
+		t.Fatalf("PrepareMounts calls after reuse = %d, want 1", prepareCalls)
+	}
+	changed := request
+	changed.Meta.Revision = "rev2"
+	if _, err := launcher.Up(context.Background(), changed); err == nil {
+		t.Fatal("Up() accepted a changed revision without recreate")
+	}
+	if prepareCalls != 1 {
+		t.Fatalf("PrepareMounts calls after revision rejection = %d, want 1", prepareCalls)
+	}
+	launcher.PrepareMounts = func([]Mount) error { return errors.New("prepare denied") }
+	changed.Recreate = true
+	if _, err := launcher.Up(context.Background(), changed); err == nil || !strings.Contains(err.Error(), "prepare denied") {
+		t.Fatalf("Up() error = %v, want prepare denied", err)
+	}
+	existing, err := store.Load(request.Name)
+	if err != nil {
+		t.Fatalf("existing state was removed: %v", err)
+	}
+	if existing.Meta.Revision != "rev1" || !launcher.Running(existing) {
+		t.Fatalf("existing instance was not preserved: %+v", existing)
+	}
+	if len(executor.terminated) != 0 {
+		t.Fatalf("existing processes were stopped after prepare failure: %v", executor.terminated)
 	}
 }
 
@@ -307,6 +443,56 @@ func TestDownStopsProcessesAndDeletesState(t *testing.T) {
 	}
 }
 
+func TestRunningRequiresProjectProcess(t *testing.T) {
+	launcher, executor, _ := newTestLauncher(t)
+	instance := Instance{Runner: ProcessRef{PID: 9101}, Store: ProcessRef{PID: 9102}}
+	executor.alive[9101] = true
+	executor.alive[9102] = true
+	if launcher.Running(instance) {
+		t.Fatal("Running accepted state with no project mount process")
+	}
+}
+
+func TestLegacyWorkspaceStateRemainsOperational(t *testing.T) {
+	launcher, executor, store := newTestLauncher(t)
+	s := testMicrovmSpec()
+	s.Microvm.Workspace = "/workspace"
+	instance := Instance{
+		Version:   Version,
+		Name:      "bsb-demo-work-deadbeef",
+		Box:       "demo",
+		Project:   "/work",
+		Spec:      s,
+		Meta:      meta.Meta{Shell: s.Shell},
+		Runner:    ProcessRef{PID: 9001},
+		Store:     ProcessRef{PID: 9002},
+		Workspace: ProcessRef{PID: 9003},
+	}
+	for _, ref := range []ProcessRef{instance.Runner, instance.Store, instance.Workspace} {
+		executor.alive[ref.PID] = true
+	}
+	if err := store.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	if err := launcher.Enter(context.Background(), instance.Name, "/nix/store/bsb", false); err != nil {
+		t.Fatal(err)
+	}
+	enter := executor.runs[len(executor.runs)-1]
+	if joined := strings.Join(enter.Args, " "); !strings.Contains(joined, "cd '/workspace'") {
+		t.Fatalf("legacy enter argv = %s, want fixed workspace cwd", joined)
+	}
+	if err := launcher.Down(context.Background(), instance.Name); err != nil {
+		t.Fatal(err)
+	}
+	wantTerminated := []int{9001, 9003, 9002}
+	if !slices.Equal(executor.terminated, wantTerminated) {
+		t.Fatalf("legacy termination order = %v, want %v", executor.terminated, wantTerminated)
+	}
+	if _, err := store.Load(instance.Name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy state remains after down: %v", err)
+	}
+}
+
 func TestEnterAndExecRemoteArgv(t *testing.T) {
 	launcher, executor, _ := newTestLauncher(t)
 	request := testUpRequest("rev1")
@@ -320,7 +506,7 @@ func TestEnterAndExecRemoteArgv(t *testing.T) {
 	}
 	enter := executor.runs[len(executor.runs)-1]
 	joined := strings.Join(enter.Args, " ")
-	for _, want := range []string{"-t", "cd '/workspace'", "'BSB_ENTRYPOINT=1'", "entrypoint", request.Spec.Shell} {
+	for _, want := range []string{"-t", "cd '/work'", "'BSB_ENTRYPOINT=1'", "entrypoint", request.Spec.Shell} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("enter argv missing %q: %s", want, joined)
 		}
@@ -338,7 +524,7 @@ func TestEnterAndExecRemoteArgv(t *testing.T) {
 	}
 	execConfig := executor.runs[len(executor.runs)-1]
 	joined = strings.Join(execConfig.Args, " ")
-	for _, want := range []string{"-n", "-T", "cd '/workspace'", "'echo hi; exit 3'"} {
+	for _, want := range []string{"-n", "-T", "cd '/work'", "'echo hi; exit 3'"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("exec argv missing %q: %s", want, joined)
 		}
@@ -372,11 +558,47 @@ func TestExecPreservesRemoteExitStatus(t *testing.T) {
 }
 
 func TestRemoteCommandQuotesArgv(t *testing.T) {
-	instance := Instance{Spec: testMicrovmSpec()}
+	instance := Instance{Project: "/work", Spec: testMicrovmSpec()}
 	got := remoteCommand(instance, []string{"sh", "-c", "echo 'hi'"})
-	want := "cd '/workspace' && exec /run/current-system/sw/bin/env 'sh' '-c' 'echo '\\''hi'\\'''"
+	want := "cd '/work' && exec /run/current-system/sw/bin/env 'sh' '-c' 'echo '\\''hi'\\'''"
 	if got != want {
 		t.Fatalf("remoteCommand() = %s, want %s", got, want)
+	}
+}
+
+func TestRemoteCommandUsesRealizedProject(t *testing.T) {
+	s := testMicrovmSpec()
+	s.Microvm.Workspace = "/workspace"
+	instance := Instance{
+		Project: "/work",
+		Spec:    s,
+		Mounts:  []Mount{{Target: "/work", Mode: "rw"}},
+	}
+	got := remoteCommand(instance, []string{"true"})
+	if !strings.Contains(got, "cd '/work'") || strings.Contains(got, "cd '/workspace'") {
+		t.Fatalf("remoteCommand() = %s, want realized project cwd", got)
+	}
+}
+
+func TestReadinessScript(t *testing.T) {
+	mounts := []Mount{
+		{Target: "/work space", Mode: "rw"},
+		{Target: "/mnt/shared", Mode: "ro"},
+		{Target: "/work';echo inject", Mode: "rw"},
+	}
+	script := readinessScript(mounts)
+	for _, want := range []string{
+		"findmnt -n -o OPTIONS --mountpoint",
+		"check_mount '/work space' 'rw'",
+		"check_mount '/mnt/shared' 'ro'",
+		"check_mount " + shellQuote("/work';echo inject") + " 'rw'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("readiness script missing %q:\n%s", want, script)
+		}
+	}
+	if output, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("readiness script syntax: %v: %s\n%s", err, output, script)
 	}
 }
 
@@ -396,10 +618,27 @@ func TestHasRef(t *testing.T) {
 }
 
 func TestValidateUpRequest(t *testing.T) {
-	launcher, _, _ := newTestLauncher(t)
-	request := testUpRequest("")
-	if _, err := launcher.Up(context.Background(), request); err == nil || !strings.Contains(err.Error(), "incomplete") {
-		t.Fatalf("Up() error = %v, want incomplete request", err)
+	tests := []struct {
+		name   string
+		mutate func(*UpRequest)
+		want   string
+	}{
+		{name: "missing revision", mutate: func(r *UpRequest) { r.Meta.Revision = "" }, want: "incomplete"},
+		{name: "missing mounts", mutate: func(r *UpRequest) { r.Mounts = nil }, want: "incomplete"},
+		{name: "project not mounted", mutate: func(r *UpRequest) { r.Mounts[0].Target = "/other" }, want: "project has no realized mount"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			launcher, executor, _ := newTestLauncher(t)
+			request := testUpRequest("rev1")
+			tc.mutate(&request)
+			if _, err := launcher.Up(context.Background(), request); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Up() error = %v, want text %q", err, tc.want)
+			}
+			if len(executor.starts) != 0 {
+				t.Fatal("Up() started processes for an invalid request")
+			}
+		})
 	}
 }
 
@@ -436,7 +675,7 @@ func TestUpCancellationCleansPersistedProcesses(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Up() error = %v, want context cancellation", err)
 	}
-	if persisted.Runner.PID == 0 || persisted.Store.PID == 0 || persisted.Workspace.PID == 0 {
+	if persisted.Runner.PID == 0 || persisted.Store.PID == 0 || len(persisted.Mounts) != 1 || persisted.Mounts[0].Process.PID == 0 {
 		t.Fatalf("state during boot has incomplete process refs: %+v", persisted)
 	}
 	if _, err := store.Load(request.Name); !errors.Is(err, ErrNotFound) {
@@ -459,7 +698,7 @@ func TestUpRecreatesWhenDaemonDies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	executor.alive[first.Workspace.PID] = false
+	executor.alive[first.Mounts[0].Process.PID] = false
 	if _, err := launcher.Up(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
@@ -470,8 +709,8 @@ func TestUpRecreatesWhenDaemonDies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Workspace.PID == first.Workspace.PID {
-		t.Fatal("workspace process was not replaced")
+	if second.Mounts[0].Process.PID == first.Mounts[0].Process.PID {
+		t.Fatal("project process was not replaced")
 	}
 }
 
@@ -557,7 +796,7 @@ func TestUpReadinessFailureRetriesAndReportsLastError(t *testing.T) {
 	if lastReadyErr == readinessErr {
 		for _, want := range []string{
 			"timeout waiting for SSH readiness",
-			"workspace must be writable and /nix/store readable",
+			"declared mounts must have their configured modes",
 			"exit status 1",
 		} {
 			if !strings.Contains(err.Error(), want) {
@@ -570,7 +809,7 @@ func TestUpReadinessFailureRetriesAndReportsLastError(t *testing.T) {
 				t.Fatalf("Up() error = %v, want text %q", err, want)
 			}
 		}
-		if strings.Contains(err.Error(), "workspace must be writable") {
+		if strings.Contains(err.Error(), "declared mounts must have their configured modes") {
 			t.Fatalf("transport failure was misclassified as guest readiness failure: %v", err)
 		}
 	} else {
@@ -586,7 +825,7 @@ func TestUpSignalKilledProbeIsNotReadinessFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "timeout waiting for SSH") {
 		t.Fatalf("Up() error = %v, want overall SSH timeout", err)
 	}
-	if strings.Contains(err.Error(), "workspace must be writable") {
+	if strings.Contains(err.Error(), "declared mounts must have their configured modes") {
 		t.Fatalf("signal-killed probe was misclassified as guest readiness failure: %v", err)
 	}
 }
@@ -622,7 +861,7 @@ func TestUpProbeTimeoutRetries(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "timeout waiting for SSH") {
 		t.Fatalf("Up() error = %v, want overall SSH timeout", err)
 	}
-	if strings.Contains(err.Error(), "workspace must be writable") {
+	if strings.Contains(err.Error(), "declared mounts must have their configured modes") {
 		t.Fatalf("probe timeout was misclassified as guest readiness failure: %v", err)
 	}
 	readyCalls := 0

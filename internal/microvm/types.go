@@ -17,12 +17,11 @@ const (
 	Version = 1
 
 	storeSocket     = "store.sock"
-	workspaceSocket = "workspace.sock"
-	workspaceTag    = "bsbworkspace"
 	networkID       = "bsbnet"
 	networkMAC      = "52:54:00:12:34:56"
 	sshCredential   = "bsb_ssh_pub"
 	envCredential   = "bsb_env"
+	mountCredential = "bsb_mounts"
 )
 
 var (
@@ -55,7 +54,8 @@ type Instance struct {
 	Port      int        `json:"port"`
 	Runner    ProcessRef `json:"runner"`
 	Store     ProcessRef `json:"store"`
-	Workspace ProcessRef `json:"workspace"`
+	Mounts    []Mount    `json:"mounts,omitempty"`
+	Workspace ProcessRef `json:"workspace,omitzero"`
 	Dir       string     `json:"-"`
 }
 
@@ -66,6 +66,7 @@ type UpRequest struct {
 	Project  string
 	Spec     spec.Spec
 	Meta     meta.Meta
+	Mounts   []Mount
 	Env      []string
 	Recreate bool
 }
@@ -117,7 +118,6 @@ func ValidateSpec(s spec.Spec) error {
 		{name: "ssh", value: s.Microvm.SSH},
 		{name: "sshKeygen", value: s.Microvm.SSHKeygen},
 		{name: "user", value: s.Microvm.User},
-		{name: "workspace", value: s.Microvm.Workspace},
 	}
 	for _, field := range required {
 		if strings.TrimSpace(field.value) == "" {
@@ -127,9 +127,10 @@ func ValidateSpec(s spec.Spec) error {
 	if !userPattern.MatchString(s.Microvm.User) {
 		return fmt.Errorf("microvm: invalid guest user %q", s.Microvm.User)
 	}
-	workspace := s.Microvm.Workspace
-	if !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || workspace == "/" {
-		return fmt.Errorf("microvm: invalid guest workspace %q", workspace)
+	if workspace := s.Microvm.Workspace; workspace != "" {
+		if !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || workspace == "/" {
+			return fmt.Errorf("microvm: invalid guest workspace %q", workspace)
+		}
 	}
 	if s.Shell == "" {
 		return errors.New("microvm: missing guest shell")

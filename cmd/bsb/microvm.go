@@ -113,7 +113,7 @@ func microvmAnySelected(cmd *cobra.Command, opts *cliOptions) (bool, error) {
 	return len(instances) != 0, nil
 }
 
-func microvmUpRevision(s spec.Spec, resolved resolvedUpDirs, desiredMeta meta.Meta) (string, error) {
+func microvmUpRevision(s spec.Spec, resolved resolvedUpDirs, desiredMeta meta.Meta, logicalMounts []string) (string, error) {
 	envFileEntries, err := podman.ParseEnvFile(s.EnvFile)
 	if err != nil {
 		return "", err
@@ -123,6 +123,7 @@ func microvmUpRevision(s spec.Spec, resolved resolvedUpDirs, desiredMeta meta.Me
 		Spec:           s,
 		Dirs:           resolved.ordered,
 		EnvFileEntries: envFileEntries,
+		Mounts:         logicalMounts,
 		Meta:           desiredMeta,
 	})
 }
@@ -144,12 +145,6 @@ func runMicrovmUp(
 	if len(unsafeBinds) != 0 || len(packages) != 0 || len(devShells) != 0 {
 		return usageError{errors.New("microvm supports box packages only; --unsafe-bind, --package, and --devshell are not supported")}
 	}
-	if len(dirs) != 1 {
-		return usageError{errors.New("microvm requires exactly one project directory")}
-	}
-	if len(s.MountsRO) != 0 || len(s.MountsRW) != 0 || len(s.MountsTry) != 0 || len(s.MountsTryRO) != 0 {
-		return usageError{errors.New("microvm does not support additional box mounts")}
-	}
 	resolved, err := resolveUpDirs(box, dirs)
 	if err != nil {
 		return err
@@ -157,13 +152,17 @@ func runMicrovmUp(
 	if err := podman.CheckBlockedProjects(resolved.projects, nil, os.Getenv("HOME"), os.Getenv("XDG_CONFIG_HOME")); err != nil {
 		return err
 	}
+	mounts, logicalMounts, err := microvm.ResolveMounts(s, resolved.mounts)
+	if err != nil {
+		return usageError{err}
+	}
 	desiredMeta := meta.Meta{
 		Version: meta.Version,
 		Project: resolved.project,
 		Mounts:  resolved.mounts,
 		Shell:   s.Shell,
 	}
-	revision, err := microvmUpRevision(s, resolved, desiredMeta)
+	revision, err := microvmUpRevision(s, resolved, desiredMeta, logicalMounts)
 	if err != nil {
 		return err
 	}
@@ -198,6 +197,7 @@ func runMicrovmUp(
 		Project:  resolved.project,
 		Spec:     s,
 		Meta:     desiredMeta,
+		Mounts:   mounts,
 		Env:      env,
 		Recreate: recreate,
 	})

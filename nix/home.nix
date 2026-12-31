@@ -161,7 +161,6 @@ let
           ssh = "${pkgs.openssh}/bin/ssh";
           sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           user = userName;
-          workspace = "/workspace";
         };
         sandboxPath = "${sandboxTools}/bin";
         nixpkgsPath = pkgs.path;
@@ -269,11 +268,6 @@ let
   microvmRoots = lib.filter (root: root != null) (
     lib.mapAttrsToList (_: box: box.microvmGcRoot) enabledBoxes
   );
-  microvmMountAssertions = lib.mapAttrsToList (name: box: {
-    assertion = box.roBinds == [ ] && box.binds == [ ] && box.tryBinds == [ ] && box.tryRoBinds == [ ];
-    message = "bsb.boxes.${name}: microvm supports only the RO store and one RW workspace; additional mounts are not supported";
-  }) (lib.filterAttrs (_: box: box.backend == "microvm") enabledBoxes);
-
   # one specs dir with <name>.json per enabled box, injected into the package
   # build; null keeps the committed example spec in the standalone flake build
   specsDir =
@@ -406,7 +400,6 @@ in
         );
         message = "bsb.boxes: box names must match ^[a-z0-9][a-z0-9-]*$ and must not be \"all\", got: ${lib.concatStringsSep ", " (lib.attrNames config.bsb.boxes)}";
       }
-    ]
-    ++ microvmMountAssertions;
+    ];
   };
 }

@@ -102,15 +102,19 @@ let
     }
   );
   microvmBox = microvmEval.config.bsb.boxes.microvm-box;
-  microvmInvalidEval = evalWith (
+  microvmMountedEval = evalWith (
     lib.recursiveUpdate mountDefaults {
       bsb.enable = true;
       bsb.boxes.microvm-box = {
         backend = "microvm";
         binds = [ "/tmp/explicit-rw" ];
+        roBinds = lib.mkForce [ "/tmp/explicit-ro" ];
+        tryBinds = [ "/tmp/explicit-try-rw" ];
+        tryRoBinds = [ "/tmp/explicit-try-ro" ];
       };
     }
   );
+  microvmMountedBox = microvmMountedEval.config.bsb.boxes.microvm-box;
   globalShellBoxes =
     (evalWith {
       bsb.shell = pkgs.zsh;
@@ -175,10 +179,15 @@ let
       && microvmBox.spec.mountsRW == [ ]
       && microvmBox.spec.mountsTry == [ ]
       && microvmBox.spec.mountsTryRO == [ ];
-    microvmAssertionsPass = lib.all (a: a.assertion) microvmEval.config.assertions;
-    microvmExplicitMountsRejected = lib.any (
-      a: !a.assertion && lib.hasInfix "additional mounts are not supported" a.message
-    ) microvmInvalidEval.config.assertions;
+    microvmExplicitMountsRendered =
+      microvmMountedBox.spec.mountsRO == [ "/tmp/explicit-ro" ]
+      && microvmMountedBox.spec.mountsRW == [ "/tmp/explicit-rw" ]
+      && microvmMountedBox.spec.mountsTry == [ "/tmp/explicit-try-rw" ]
+      && microvmMountedBox.spec.mountsTryRO == [ "/tmp/explicit-try-ro" ];
+    microvmAssertionsPass =
+      lib.all (a: a.assertion) microvmEval.config.assertions
+      && lib.all (a: a.assertion) microvmMountedEval.config.assertions;
+    microvmWorkspaceRemoved = !(microvmBox.spec.microvm ? workspace);
     microvmPodmanDisabled = !microvmEval.config.services.podman.enable;
     microvmHomePackages = builtins.length microvmEval.config.home.packages == 2;
     specEnvPrefixes = spec.envPrefixes;
@@ -227,8 +236,9 @@ let
     microvmRunnerPresent = true;
     microvmGcRootPresent = true;
     microvmMountsEmpty = true;
+    microvmExplicitMountsRendered = true;
     microvmAssertionsPass = true;
-    microvmExplicitMountsRejected = true;
+    microvmWorkspaceRemoved = true;
     microvmPodmanDisabled = true;
     microvmHomePackages = true;
     specEnvPrefixes = [ "BSB_*" ];
@@ -272,7 +282,7 @@ let
     resetDropsDefaults = true;
   };
   mismatches = lib.filterAttrs (k: _: results.${k} != expected.${k}) expected;
-  # Inspect generated account and SSH artifacts as well as executable paths.
+  # Inspect generated account, SSH, and mount artifacts as well as executables.
   microvmCheck = ''
     test -x '${microvmBox.spec.microvm.runner}'
     test -x '${microvmBox.spec.microvm.ssh}'
@@ -285,6 +295,21 @@ let
     grep -q '^PasswordAuthentication no$' "$system_dir/etc/ssh/sshd_config"
     grep -q '^KbdInteractiveAuthentication no$' "$system_dir/etc/ssh/sshd_config"
     grep -q '^UsePAM no$' "$system_dir/etc/ssh/sshd_config"
+    mount_unit="$system_dir/etc/systemd/system/bsb-mounts.service"
+    test -f "$mount_unit"
+    grep -q '^ImportCredential=bsb_mounts$' "$mount_unit"
+    grep -q '^Before=sshd.service$' "$mount_unit"
+    grep -q 'bsb-mounts.service' "$system_dir/etc/systemd/system/sshd.service"
+    mount_script=$(grep -o '/nix/store/[^ ]*-unit-script-bsb-mounts-start/bin/bsb-mounts-start' "$mount_unit" | head -n 1)
+    grep -q 'mount -t virtiofs -o "$mode,nosuid,nodev" "$tag" "$target"' "$mount_script"
+    grep -q 'missing mount credential' "$mount_script"
+    grep -q 'failed to mount' "$mount_script"
+    grep -q 'if \[ ! -d "\$target" \]' "$mount_script"
+    grep -q 'done < "$CREDENTIALS_DIRECTORY/bsb_mounts"' "$mount_script"
+    if grep -q '/workspace' "$system_dir/etc/fstab"; then
+      echo 'fixed workspace remains in guest fstab' >&2
+      exit 1
+    fi
   '';
 in
 if mismatches == { } then

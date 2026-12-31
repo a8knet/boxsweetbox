@@ -75,19 +75,43 @@ func TestMicrovmCLIError(t *testing.T) {
 func TestRunMicrovmUpRejectsUnsupportedOptions(t *testing.T) {
 	cmd := newRootCmd()
 	opts := &cliOptions{}
-	err := runMicrovmUp(cmd, opts, "demo", testCLIMicrovmSpec(), []string{"/one", "/two"}, nil, nil, nil, false)
-	if err == nil || !strings.Contains(err.Error(), "exactly one") {
-		t.Fatalf("runMicrovmUp() error = %v, want exactly-one error", err)
-	}
-	err = runMicrovmUp(cmd, opts, "demo", testCLIMicrovmSpec(), []string{"/one"}, []string{"/unsafe"}, nil, nil, false)
+	err := runMicrovmUp(cmd, opts, "demo", testCLIMicrovmSpec(), []string{"/one"}, []string{"/unsafe"}, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("runMicrovmUp() error = %v, want unsupported-options error", err)
 	}
-	withMounts := testCLIMicrovmSpec()
-	withMounts.MountsRO = []string{"/etc"}
-	err = runMicrovmUp(cmd, opts, "demo", withMounts, []string{"/one"}, nil, nil, nil, false)
-	if err == nil || !strings.Contains(err.Error(), "additional box mounts") {
-		t.Fatalf("runMicrovmUp() error = %v, want additional-mounts error", err)
+}
+
+func TestRunMicrovmUpDryRunAcceptsMounts(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "runtime"))
+	makeDir := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	projectRW := makeDir("project-rw")
+	projectRO := makeDir("project-ro")
+	ro := makeDir("ro")
+	missingRW := filepath.Join(root, "missing-rw")
+	s := testCLIMicrovmSpec()
+	s.MountsRO = []string{ro + ":/mnt/ro"}
+	s.MountsRW = []string{missingRW}
+	s.MountsTry = []string{filepath.Join(root, "missing-optional") + ":/mnt/optional"}
+	cmd := newRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	opts := &cliOptions{dryRun: dryRunRO}
+	if err := runMicrovmUp(cmd, opts, "demo", s, []string{projectRW, projectRO + ":ro"}, nil, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "microvm up demo "+projectRW) {
+		t.Fatalf("dry-run output = %q, want project %q", out.String(), projectRW)
+	}
+	if _, err := os.Stat(missingRW); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run created missing RW source: %v", err)
 	}
 }
 
@@ -103,7 +127,6 @@ func testCLIMicrovmSpec() spec.Spec {
 			SSH:       "/ssh",
 			SSHKeygen: "/ssh-keygen",
 			User:      "user",
-			Workspace: "/workspace",
 		},
 	}
 }
@@ -134,19 +157,43 @@ func TestMicrovmUpRevisionIncludesEnvFileContents(t *testing.T) {
 	s.EnvFile = envFile
 	resolved := resolvedUpDirs{ordered: []string{"/work"}}
 	desired := meta.Meta{Version: meta.Version, Project: "/work"}
-	first, err := microvmUpRevision(s, resolved, desired)
+	first, err := microvmUpRevision(s, resolved, desired, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(envFile, []byte("TOKEN=second\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	second, err := microvmUpRevision(s, resolved, desired)
+	second, err := microvmUpRevision(s, resolved, desired, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first == second {
 		t.Fatal("env-file content change did not change the microvm revision")
+	}
+}
+
+func TestMicrovmUpRevisionIncludesLogicalMounts(t *testing.T) {
+	s := testCLIMicrovmSpec()
+	resolved := resolvedUpDirs{ordered: []string{"/work"}}
+	desired := meta.Meta{Version: meta.Version, Project: "/work"}
+	first, err := microvmUpRevision(s, resolved, desired, []string{"/work:/work:rw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := microvmUpRevision(s, resolved, desired, []string{"/work:/work:rw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != again {
+		t.Fatal("identical logical mounts changed the revision")
+	}
+	changed, err := microvmUpRevision(s, resolved, desired, []string{"/work:/work:rw", "/shared:/mnt/shared:ro"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == changed {
+		t.Fatal("realized mount change did not change the microvm revision")
 	}
 }
 

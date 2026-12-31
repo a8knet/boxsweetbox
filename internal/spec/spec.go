@@ -22,7 +22,7 @@ type MicrovmSpec struct {
 	SSH              string `json:"ssh"`
 	SSHKeygen        string `json:"sshKeygen"`
 	User             string `json:"user"`
-	Workspace        string `json:"workspace"`
+	Workspace        string `json:"workspace,omitempty"`
 }
 
 type Spec struct {

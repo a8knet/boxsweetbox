@@ -43,17 +43,60 @@ let
               ];
             };
 
-            # The launcher adds the bsbworkspace device and user network at
-            # runtime. The guest mount point is fixed at /workspace.
-            fileSystems."/workspace" = {
-              device = "bsbworkspace";
-              fsType = "virtiofs";
-              options = [
-                "rw"
-                "x-systemd.device-timeout=10s"
+            # The launcher supplies the realized runtime mount table through
+            # fw_cfg. This oneshot mounts every export before SSH becomes ready.
+            systemd.services.bsb-mounts = {
+              before = [ "sshd.service" ];
+              wantedBy = [ "sshd.service" ];
+              serviceConfig = {
+                Type = "oneshot";
+                ImportCredential = [ "bsb_mounts" ];
+              };
+              path = [
+                pkgs.coreutils
+                pkgs.util-linux
               ];
+              script = ''
+                if [ ! -r "$CREDENTIALS_DIRECTORY/bsb_mounts" ]; then
+                  echo "bsb: missing mount credential" >&2
+                  exit 1
+                fi
+                while IFS=$'\t' read -r tag target mode; do
+                  if [ -z "$tag" ]; then
+                    continue
+                  fi
+                  case "$target" in
+                    /*) ;;
+                    *) echo "bsb: invalid mount target: $target" >&2; exit 1 ;;
+                  esac
+                  case "$mode" in
+                    ro|rw) ;;
+                    *) echo "bsb: invalid mount mode: $mode" >&2; exit 1 ;;
+                  esac
+                  if [ ! -d "$target" ]; then
+                    mkdir -p "$target"
+                    case "$target" in
+                      "${guestHome}"/*)
+                        chown ${lib.escapeShellArg (userName + ":users")} "$target"
+                        ;;
+                    esac
+                  fi
+                  if ! mount -t virtiofs -o "$mode,nosuid,nodev" "$tag" "$target"; then
+                    echo "bsb: failed to mount $tag at $target" >&2
+                    exit 1
+                  fi
+                done < "$CREDENTIALS_DIRECTORY/bsb_mounts"
+              '';
             };
-            systemd.tmpfiles.rules = [ "d /workspace 0755 root root -" ];
+
+            # Runtime mounts can create nested targets below these parents.
+            systemd.tmpfiles.rules = [
+              "d ${guestHome}/.config 0755 ${userName} users -"
+              "d ${guestHome}/.cache 0755 ${userName} users -"
+              "d ${guestHome}/.local 0755 ${userName} users -"
+              "d ${guestHome}/.local/share 0755 ${userName} users -"
+              "d ${guestHome}/.local/state 0755 ${userName} users -"
+            ];
 
             networking.useDHCP = true;
             networking.firewall.allowedTCPPorts = [ 22 ];
@@ -81,7 +124,10 @@ let
               # SSH remote commands use POSIX quoting; enter selects the box shell.
               shell = pkgs.runtimeShell;
             };
-            environment.systemPackages = [ tools ];
+            environment.systemPackages = [
+              tools
+              pkgs.util-linux
+            ];
 
             # The private key remains in the launcher's mode-0600 runtime
             # directory. Only the public key and environment credential cross
@@ -108,8 +154,14 @@ let
                   "$CREDENTIALS_DIRECTORY/bsb_env" ${lib.escapeShellArg (guestSSHDir + "/environment")}
               '';
             };
-            systemd.services.sshd.requires = [ "bsb-credentials.service" ];
-            systemd.services.sshd.after = [ "bsb-credentials.service" ];
+            systemd.services.sshd.requires = [
+              "bsb-credentials.service"
+              "bsb-mounts.service"
+            ];
+            systemd.services.sshd.after = [
+              "bsb-credentials.service"
+              "bsb-mounts.service"
+            ];
           })
         ];
       };

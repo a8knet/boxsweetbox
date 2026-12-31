@@ -22,7 +22,6 @@ func testMicrovmSpec() spec.Spec {
 			SSH:       "/ssh",
 			SSHKeygen: "/ssh-keygen",
 			User:      "user",
-			Workspace: "/workspace",
 		},
 	}
 }
@@ -41,6 +40,24 @@ func TestSpecBackendDefaultsAndJSONCompatibility(t *testing.T) {
 	}
 	if got := testMicrovmSpec().BackendName(); got != "microvm" {
 		t.Fatalf("BackendName() = %q, want microvm", got)
+	}
+}
+
+func TestInstanceJSONLegacyWorkspaceCompatibility(t *testing.T) {
+	data, err := json.Marshal(Instance{Version: Version, Name: "box", Box: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"workspace"`) {
+		t.Fatalf("new instance JSON contains an empty legacy workspace: %s", data)
+	}
+	legacy := []byte(`{"version":1,"name":"box","box":"demo","workspace":{"pid":42}}`)
+	var instance Instance
+	if err := json.Unmarshal(legacy, &instance); err != nil {
+		t.Fatal(err)
+	}
+	if instance.Workspace.PID != 42 {
+		t.Fatalf("legacy workspace PID = %d, want 42", instance.Workspace.PID)
 	}
 }
 
