@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"charm.land/fang/v2"
@@ -13,9 +14,8 @@ import (
 	"bsb/internal/spec"
 )
 
-// TestMain pins fang's render width (read once per process from this env)
-// so help output tests are deterministic, and disables color so output
-// comparisons see plain text.
+// TestMain pins fang's render width (read once per process from this env),
+// disables color, and keeps command tests away from real user state.
 func TestMain(m *testing.M) {
 	if err := os.Setenv("__FANG_TEST_WIDTH", "100"); err != nil {
 		panic(err)
@@ -23,7 +23,40 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("NO_COLOR", "1"); err != nil {
 		panic(err)
 	}
-	os.Exit(m.Run())
+	root, err := os.MkdirTemp("", "bsb-test-")
+	if err != nil {
+		panic(err)
+	}
+	runtimeDir := filepath.Join(root, "runtime")
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		panic(err)
+	}
+	oldRuntime, hadRuntime := os.LookupEnv("XDG_RUNTIME_DIR")
+	oldHome, hadHome := os.LookupEnv("HOME")
+	if err := os.Setenv("XDG_RUNTIME_DIR", runtimeDir); err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("HOME", root); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	restore := func(key, value string, present bool) {
+		var err error
+		if present {
+			err = os.Setenv(key, value)
+		} else {
+			err = os.Unsetenv(key)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "restore %s: %v\n", key, err)
+		}
+	}
+	restore("XDG_RUNTIME_DIR", oldRuntime, hadRuntime)
+	restore("HOME", oldHome, hadHome)
+	if err := os.RemoveAll(root); err != nil {
+		fmt.Fprintf(os.Stderr, "remove test state: %v\n", err)
+	}
+	os.Exit(code)
 }
 
 // Helpers podman spawns inherit the podman process env, not the container

@@ -1,10 +1,14 @@
 {
   description = "Box, Sweet Box — bsb: podman sandbox launcher for agent CLIs";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    microvm.url = "github:microvm-nix/microvm.nix";
+    microvm.inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    { nixpkgs, microvm, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -12,6 +16,10 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+      homeModule = { ... }: {
+        _module.args = { inherit microvm; };
+        imports = [ ./nix/home.nix ];
+      };
     in
     {
       packages = forAllSystems (pkgs: {
@@ -32,8 +40,8 @@
         };
       });
 
-      checks = forAllSystems (pkgs: import ./nix/checks { inherit pkgs; });
+      checks = forAllSystems (pkgs: import ./nix/checks { inherit pkgs microvm homeModule; });
 
-      homeModules.default = import ./nix/home.nix;
+      homeModules.default = homeModule;
     };
 }

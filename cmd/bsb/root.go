@@ -44,7 +44,7 @@ func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
 // rejectNoopOutputFlags rejects output flags on execution paths that do not
 // use them. Help and completion bypass these RunE checks by convention.
 func rejectNoopOutputFlags(cmd *cobra.Command) error {
-	for _, name := range []string{"dry-run", "verbose"} {
+	for _, name := range []string{"dry-run", "verbose", "backend"} {
 		if cmd.Root().PersistentFlags().Changed(name) {
 			return usageError{fmt.Errorf("--%s is not supported by %s", name, cmd.CommandPath())}
 		}
@@ -86,11 +86,41 @@ func (m *dryRunMode) Type() string { return "mode" }
 func (m dryRunMode) enabled() bool  { return m != dryRunOff }
 func (m dryRunMode) readOnly() bool { return m == dryRunRO }
 
+// backendMode selects a runtime explicitly, or leaves selection to the box
+// spec. The empty value preserves the original Podman default.
+type backendMode string
+
+const (
+	backendAuto    backendMode = ""
+	backendPodman  backendMode = "podman"
+	backendMicrovm backendMode = "microvm"
+)
+
+func (m *backendMode) Set(value string) error {
+	switch backendMode(value) {
+	case backendPodman, backendMicrovm:
+		*m = backendMode(value)
+		return nil
+	default:
+		return fmt.Errorf("invalid backend %q (want podman or microvm)", value)
+	}
+}
+
+func (m *backendMode) String() string {
+	if m == nil {
+		return ""
+	}
+	return string(*m)
+}
+
+func (m *backendMode) Type() string { return "backend" }
+
 // cliOptions holds root persistent flag state for one command tree. Writers
 // are invocation-specific and are supplied to newRunner inside RunE.
 type cliOptions struct {
 	dryRun  dryRunMode
 	verbose bool
+	backend backendMode
 }
 
 // bindFlags registers the root persistent flags without changing their
@@ -100,6 +130,21 @@ func (o *cliOptions) bindFlags(cmd *cobra.Command) {
 	flags.Var(&o.dryRun, "dry-run", "ro=read-only (default), live=Nix writes")
 	flags.Lookup("dry-run").NoOptDefVal = "ro"
 	flags.BoolVar(&o.verbose, "verbose", false, "log commands and exit codes; dry-run wins")
+	flags.Var(&o.backend, "backend", "podman or microvm (default: spec or podman)")
+}
+
+func (o *cliOptions) backendFor(s spec.Spec) (backendMode, error) {
+	if o.backend != backendAuto {
+		return o.backend, nil
+	}
+	switch s.BackendName() {
+	case string(backendPodman):
+		return backendPodman, nil
+	case string(backendMicrovm):
+		return backendMicrovm, nil
+	default:
+		return backendAuto, fmt.Errorf("unknown backend %q in box spec", s.Backend)
+	}
 }
 
 // newRootCmd builds the stable verb-first command tree. Box names are
@@ -110,11 +155,12 @@ func newRootCmd() *cobra.Command {
 
 	root := &cobra.Command{
 		Use:   prog,
-		Short: "Podman sandbox launcher",
-		Long: prog + " manages the podman sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
-			"up <box> <project> creates or reuses a container, down <ref>|all removes containers, " +
-			"enter opens an interactive shell, exec runs a command, and ls [box|all] lists containers; " +
-			"boxes lists configured boxes and prints their specs; select dry-run modes with --dry-run=MODE.",
+		Short: "Sandbox launcher",
+		Long: prog + " manages the sandboxes of the embedded boxes (" + strings.Join(spec.Boxes(), ", ") + "): " +
+			"up <box> <project> creates or reuses an instance, down <ref>|all removes instances, " +
+			"enter opens an interactive shell, exec runs a command, and ls [box|all] lists instances; " +
+			"boxes lists configured boxes and prints their specs; select dry-run modes with --dry-run=MODE " +
+			"and backends with --backend.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          rootArgs,
@@ -258,6 +304,16 @@ func newUpCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			backend, err := opts.backendFor(s)
+			if err != nil {
+				return err
+			}
+			if backend == backendPodman && s.BackendName() == string(backendMicrovm) {
+				return usageError{errors.New("box spec requires microvm; --backend podman is incompatible")}
+			}
+			if backend == backendMicrovm {
+				return runMicrovmUp(cmd, opts, box, s, args[1:], unsafeBinds, packages, devShells, recreate)
+			}
 			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			return runUp(r, prog, box, s, args[1:], unsafeBinds, packages, devShells, recreate)
 		},
@@ -281,10 +337,28 @@ func newDownCmd(opts *cliOptions) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeDownArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			if args[0] == "all" {
+				if opts.backend == backendMicrovm {
+					return runMicrovmDownAll(cmd, opts)
+				}
+				selected, err := microvmAnySelected(cmd, opts)
+				if err != nil {
+					return err
+				}
+				if selected {
+					return runAutoDownAll(cmd, opts)
+				}
+				r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 				return runDownAll(r, prog)
 			}
+			selected, err := microvmRefSelected(cmd, opts, args[0])
+			if err != nil {
+				return err
+			}
+			if selected {
+				return runMicrovmDown(cmd, args[0])
+			}
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			return runDown(r, args[0])
 		},
 	}
@@ -355,6 +429,13 @@ func newEnterCmd(opts *cliOptions) *cobra.Command {
 		Args:              usageArgs(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeFirstContainerRef(cobra.ShellCompDirectiveNoFileComp),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			selected, err := microvmRefSelected(cmd, opts, args[0])
+			if err != nil {
+				return err
+			}
+			if selected {
+				return runMicrovmEnter(cmd, args[0])
+			}
 			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			return runEnter(r, prog, args[0])
 		},
@@ -399,6 +480,13 @@ func newExecCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return usageError{err}
 			}
+			selected, err := microvmRefSelected(cmd, opts, ref)
+			if err != nil {
+				return err
+			}
+			if selected {
+				return runMicrovmExec(cmd, ref, command, interactive, tty)
+			}
 			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			return runExec(r, ref, command, interactive, tty)
 		},
@@ -430,13 +518,27 @@ func newLsCmd(opts *cliOptions) *cobra.Command {
 		Args:              usageArgs(cobra.MatchAll(cobra.MaximumNArgs(1), validateLsArg)),
 		ValidArgsFunction: completeLsArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
-			if len(args) == 0 || args[0] == "all" {
-				return runLsAll(r, format)
+			all := len(args) == 0 || args[0] == "all"
+			box := ""
+			if !all {
+				box = args[0]
+				if _, err := loadSpec(box); err != nil {
+					return err
+				}
 			}
-			box := args[0]
-			if _, err := loadSpec(box); err != nil {
+			if opts.backend == backendMicrovm {
+				return runMicrovmLs(cmd, box, format, all)
+			}
+			selected, err := microvmAnySelected(cmd, opts)
+			if err != nil {
 				return err
+			}
+			if selected {
+				return runAutoLs(cmd, opts, box, format, all)
+			}
+			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if all {
+				return runLsAll(r, format)
 			}
 			return runLs(r, box, format)
 		},

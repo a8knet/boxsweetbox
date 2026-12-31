@@ -5,6 +5,7 @@
   config,
   lib,
   pkgs,
+  microvm,
   ...
 }:
 let
@@ -124,12 +125,72 @@ let
       shell = lib.getExe (shellPackageFor box);
     };
 
+  # Render the separate microvm path only for boxes that select it. The
+  # existing mkSpec above remains the Podman compatibility path.
+  mkMicrovm =
+    name: box:
+    let
+      userName = config.home.username;
+      sandboxTools = pkgs.buildEnv {
+        name = "bsb-${name}-microvm-tools";
+        paths = packagesFor box;
+      };
+      guest = import ./microvm.nix {
+        inherit
+          microvm
+          pkgs
+          lib
+          name
+          userName
+          ;
+        tools = sandboxTools;
+        uid = config.bsb.uid;
+        gid = config.bsb.gid;
+      };
+    in
+    {
+      gcRoot = guest.gcRoot;
+      spec = {
+        appName = name;
+        backend = "microvm";
+        microvm = {
+          runner = "${guest.runner}/bin/microvm-run";
+          shutdown = "${guest.runner}/bin/microvm-shutdown";
+          virtiofsd = "${pkgs.virtiofsd}/bin/virtiofsd";
+          virtiofsdSandbox = "namespace";
+          ssh = "${pkgs.openssh}/bin/ssh";
+          sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
+          user = userName;
+          workspace = "/workspace";
+        };
+        sandboxPath = "${sandboxTools}/bin";
+        nixpkgsPath = pkgs.path;
+        mountsRO = config.bsb.defaultRoBinds ++ box.roBinds;
+        mountsRW = config.bsb.defaultBinds ++ box.binds;
+        mountsTry = config.bsb.defaultTryBinds ++ box.tryBinds;
+        mountsTryRO = config.bsb.defaultTryRoBinds ++ box.tryRoBinds;
+        envPass = sharedEnvs;
+        envPrefixes = box.envPrefixes;
+        envFile = if box.envFile == null then "" else box.envFile;
+        promptSuffix = "[${name}] ";
+        shell = lib.getExe (shellPackageFor box);
+      };
+    };
+
   boxType = lib.types.submodule (
     { name, config, ... }:
     {
       options = {
         enable = lib.mkEnableOption "sandbox box ${name}" // {
           default = true;
+        };
+        backend = lib.mkOption {
+          type = lib.types.enum [
+            "podman"
+            "microvm"
+          ];
+          default = "podman";
+          description = "Runtime backend for this box; podman preserves the original launcher path.";
         };
         packages = lib.mkOption {
           type = lib.types.listOf lib.types.package;
@@ -168,12 +229,16 @@ let
         };
         roBinds = lib.mkOption {
           type = lib.types.listOf lib.types.str;
-          default = [
-            "/etc/machine-id"
-            "/etc/localtime"
-            "/etc/nix"
-            "/etc/static/nix"
-          ];
+          default =
+            if config.backend == "microvm" then
+              [ ]
+            else
+              [
+                "/etc/machine-id"
+                "/etc/localtime"
+                "/etc/nix"
+                "/etc/static/nix"
+              ];
           description = "Files/directories always bind-mounted read-only into the box.";
         };
         spec = lib.mkOption {
@@ -181,12 +246,29 @@ let
           readOnly = true;
           description = "The rendered spec of this box, embedded into the bsb binary.";
         };
+        microvmGcRoot = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          readOnly = true;
+          internal = true;
+          description = "GC root for the microvm tools and runner closure.";
+        };
       };
-      config.spec = mkSpec name config;
+      config =
+        let
+          rendered = mkMicrovm name config;
+        in
+        {
+          spec = if config.backend == "microvm" then rendered.spec else mkSpec name config;
+          microvmGcRoot = if config.backend == "microvm" then rendered.gcRoot else null;
+        };
     }
   );
 
   enabledBoxes = lib.filterAttrs (_: box: box.enable) config.bsb.boxes;
+  podmanBoxes = lib.filterAttrs (_: box: box.backend == "podman") enabledBoxes;
+  microvmRoots = lib.filter (root: root != null) (
+    lib.mapAttrsToList (_: box: box.microvmGcRoot) enabledBoxes
+  );
 
   # one specs dir with <name>.json per enabled box, injected into the package
   # build; null keeps the committed example spec in the standalone flake build
@@ -295,9 +377,11 @@ in
       zstd
     ];
 
-    home.packages = lib.mkIf (config.bsb.enable && enabledBoxes != { }) [ config.bsb.package ];
+    home.packages = lib.mkIf (config.bsb.enable && enabledBoxes != { }) (
+      [ config.bsb.package ] ++ microvmRoots
+    );
 
-    services.podman.enable = lib.mkIf (config.bsb.enable && enabledBoxes != { }) true;
+    services.podman.enable = lib.mkIf (config.bsb.enable && podmanBoxes != { }) true;
 
     warnings = lib.optional (enabledBoxes != { } && !config.bsb.enable) ''
       bsb.boxes are defined but bsb.enable is false: no bsb binary will be
@@ -305,9 +389,13 @@ in
       install bsb with the configured boxes.
     '';
 
-    # the box name lands in container names and labels and is a positional CLI
-    # argument, so keep it podman/flag safe; "all" is reserved for global selectors
     assertions = [
+      {
+        assertion = microvm != null;
+        message = "bsb: the microvm flake input is required";
+      }
+      # the box name lands in container names and labels and is a positional CLI
+      # argument, so keep it podman/flag safe; "all" is reserved for global selectors
       {
         assertion = lib.all (name: name != "all" && builtins.match "^[a-z0-9][a-z0-9-]*$" name != null) (
           lib.attrNames config.bsb.boxes

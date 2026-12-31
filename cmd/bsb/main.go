@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 
 	"charm.land/fang/v2"
 	"charm.land/lipgloss/v2"
@@ -42,6 +43,7 @@ func execute(root *cobra.Command) error {
 		fang.WithVersion(version),
 		fang.WithErrorHandler(errorHandler),
 		fang.WithColorSchemeFunc(colorScheme),
+		fang.WithNotifySignal(os.Interrupt, syscall.SIGTERM),
 	)
 }
 

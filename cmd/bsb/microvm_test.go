@@ -1,0 +1,294 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"bsb/internal/meta"
+	"bsb/internal/microvm"
+	"bsb/internal/spec"
+)
+
+func TestBackendModeValidation(t *testing.T) {
+	for _, value := range []string{"podman", "microvm"} {
+		var mode backendMode
+		if err := mode.Set(value); err != nil {
+			t.Errorf("Set(%q): %v", value, err)
+		}
+		if mode.String() != value {
+			t.Errorf("String() = %q, want %q", mode.String(), value)
+		}
+	}
+	var mode backendMode
+	if err := mode.Set("invalid"); err == nil {
+		t.Fatal("Set(invalid) unexpectedly succeeded")
+	}
+}
+
+func TestBackendFor(t *testing.T) {
+	cases := []struct {
+		name    string
+		flag    backendMode
+		spec    spec.Spec
+		want    backendMode
+		wantErr bool
+	}{
+		{name: "legacy default", spec: spec.Spec{}, want: backendPodman},
+		{name: "spec microvm", spec: spec.Spec{Backend: "microvm"}, want: backendMicrovm},
+		{name: "flag overrides spec", flag: backendPodman, spec: spec.Spec{Backend: "microvm"}, want: backendPodman},
+		{name: "unknown spec", spec: spec.Spec{Backend: "other"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := cliOptions{backend: tc.flag}
+			got, err := opts.backendFor(tc.spec)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("backendFor() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("backendFor() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBackendFlagRejectsUnknownValue(t *testing.T) {
+	_, err := execRoot(t, "--backend", "unknown", "ls")
+	if exitCode(err) != 2 {
+		t.Fatalf("exit code = %d, want 2 (err %v)", exitCode(err), err)
+	}
+}
+
+func TestMicrovmCLIError(t *testing.T) {
+	if err := microvmCLIError(microvm.ErrNotFound); !errors.Is(err, errUsage) {
+		t.Fatalf("ErrNotFound mapped to %v, want usage error", err)
+	}
+	if err := microvmCLIError(microvm.ExitError{Code: 7}); exitCode(err) != 7 {
+		t.Fatalf("ExitError mapped to %v, want exit 7", err)
+	}
+}
+
+func TestRunMicrovmUpRejectsUnsupportedOptions(t *testing.T) {
+	cmd := newRootCmd()
+	opts := &cliOptions{}
+	err := runMicrovmUp(cmd, opts, "demo", testCLIMicrovmSpec(), []string{"/one", "/two"}, nil, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "exactly one") {
+		t.Fatalf("runMicrovmUp() error = %v, want exactly-one error", err)
+	}
+	err = runMicrovmUp(cmd, opts, "demo", testCLIMicrovmSpec(), []string{"/one"}, []string{"/unsafe"}, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("runMicrovmUp() error = %v, want unsupported-options error", err)
+	}
+	withMounts := testCLIMicrovmSpec()
+	withMounts.MountsRO = []string{"/etc"}
+	err = runMicrovmUp(cmd, opts, "demo", withMounts, []string{"/one"}, nil, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "additional box mounts") {
+		t.Fatalf("runMicrovmUp() error = %v, want additional-mounts error", err)
+	}
+}
+
+func testCLIMicrovmSpec() spec.Spec {
+	return spec.Spec{
+		AppName: "demo",
+		Backend: "microvm",
+		Shell:   "/nix/store/bash",
+		Microvm: &spec.MicrovmSpec{
+			Runner:    "/runner",
+			Shutdown:  "/shutdown",
+			Virtiofsd: "/virtiofsd",
+			SSH:       "/ssh",
+			SSHKeygen: "/ssh-keygen",
+			User:      "user",
+			Workspace: "/workspace",
+		},
+	}
+}
+
+func createCLIMicrovmInstance(t *testing.T, name string) *microvm.Store {
+	t.Helper()
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	store := microvm.NewStore(filepath.Join(runtimeDir, "bsb", "microvm"))
+	instance := microvm.Instance{
+		Version: microvm.Version,
+		Name:    name,
+		Box:     "demo",
+		Spec:    testCLIMicrovmSpec(),
+	}
+	if err := store.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestMicrovmUpRevisionIncludesEnvFileContents(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "box.env")
+	if err := os.WriteFile(envFile, []byte("TOKEN=first\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := testCLIMicrovmSpec()
+	s.EnvFile = envFile
+	resolved := resolvedUpDirs{ordered: []string{"/work"}}
+	desired := meta.Meta{Version: meta.Version, Project: "/work"}
+	first, err := microvmUpRevision(s, resolved, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envFile, []byte("TOKEN=second\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := microvmUpRevision(s, resolved, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("env-file content change did not change the microvm revision")
+	}
+}
+
+func TestRunMicrovmUpDryRunValidatesSpec(t *testing.T) {
+	s := testCLIMicrovmSpec()
+	s.Microvm = nil
+	err := runMicrovmUp(newRootCmd(), &cliOptions{dryRun: dryRunRO}, "demo", s, []string{"/unused"}, nil, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "missing microvm spec") {
+		t.Fatalf("runMicrovmUp() error = %v, want missing microvm spec", err)
+	}
+	if exitCode(err) != 2 {
+		t.Fatalf("exit code = %d, want 2 (err %v)", exitCode(err), err)
+	}
+}
+
+func TestRunMicrovmUpDryRunChecksRevision(t *testing.T) {
+	project := t.TempDir()
+	resolved, err := resolveUpDirs("demo", []string{project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := createCLIMicrovmInstance(t, resolved.name)
+	existing, err := store.Load(resolved.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing.Meta.Revision = "old-revision"
+	if err := store.Save(existing); err != nil {
+		t.Fatal(err)
+	}
+	err = runMicrovmUp(newRootCmd(), &cliOptions{dryRun: dryRunRO}, "demo", testCLIMicrovmSpec(), []string{project}, nil, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "--recreate") {
+		t.Fatalf("runMicrovmUp() error = %v, want revision drift", err)
+	}
+}
+
+func TestMicrovmRefSelectedRejectsCrossBackendAmbiguity(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	createCLIMicrovmInstance(t, name)
+	installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROWS"
+  exit 0
+fi
+exit 99
+`)
+	t.Setenv("FAKE_LS_ROWS", name+"\tdemo\t<no value>\tUp")
+	cmd := newRootCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	selected, err := microvmRefSelected(cmd, &cliOptions{}, "deadbeef")
+	if selected || !errors.Is(err, errUsage) || !strings.Contains(err.Error(), "across podman and microvm") {
+		t.Fatalf("microvmRefSelected() = %v, %v; want cross-backend usage error", selected, err)
+	}
+	t.Setenv("FAKE_LS_ROWS", "")
+	selected, err = microvmRefSelected(cmd, &cliOptions{}, "deadbeef")
+	if err != nil || !selected {
+		t.Fatalf("microvmRefSelected() microvm-only = %v, %v; want selected", selected, err)
+	}
+}
+
+func TestMicrovmRefSelectedRequiresPodmanQuery(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	createCLIMicrovmInstance(t, name)
+	installFakePodman(t, "exit 7\n")
+	cmd := newRootCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	selected, err := microvmRefSelected(cmd, &cliOptions{}, "deadbeef")
+	if selected || err == nil || !strings.Contains(err.Error(), "use --backend microvm") {
+		t.Fatalf("microvmRefSelected() = %v, %v; want explicit-backend error", selected, err)
+	}
+}
+
+func TestMicrovmRefSelectedFallsBackOnCorruptState(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	store := createCLIMicrovmInstance(t, name)
+	dir, err := store.Dir(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "instance.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newRootCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	selected, err := microvmRefSelected(cmd, &cliOptions{}, "deadbeef")
+	if err != nil || selected {
+		t.Fatalf("microvmRefSelected() = %v, %v; want podman fallback", selected, err)
+	}
+	if !strings.Contains(errOut.String(), "warning") {
+		t.Fatalf("fallback warning = %q", errOut.String())
+	}
+}
+
+func TestRunAutoLsListsMicrovmWhenPodmanFails(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	createCLIMicrovmInstance(t, name)
+	installFakePodman(t, "exit 7\n")
+	cmd := newRootCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	if err := runAutoLs(cmd, &cliOptions{}, "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "demo "+name) {
+		t.Fatalf("microvm listing output = %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "listing microvm instances only") {
+		t.Fatalf("listing warning = %q", errOut.String())
+	}
+}
+
+func TestRunAutoDownAllDryRunIncludesBothBackends(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	store := createCLIMicrovmInstance(t, name)
+	box := testBox(t)
+	podmanName := "bsb-" + box + "-proj-a1b2c3d4"
+	installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROWS"
+  exit 0
+fi
+exit 99
+`)
+	t.Setenv("FAKE_LS_ROWS", podmanName+"\t"+box+"\t<no value>\tUp")
+	cmd := newRootCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	if err := runAutoDownAll(cmd, &cliOptions{dryRun: dryRunRO}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"podman rm -f " + podmanName, "microvm down " + name} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("dry-run output missing %q:\n%s", want, out.String())
+		}
+	}
+	if _, err := store.Load(name); err != nil {
+		t.Fatalf("dry-run removed microvm state: %v", err)
+	}
+}

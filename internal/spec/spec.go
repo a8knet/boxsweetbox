@@ -11,24 +11,49 @@ import (
 //go:embed specs
 var specsFS embed.FS
 
+// MicrovmSpec contains the host-side executables and guest connection
+// settings needed by the microvm launcher. It is present only for boxes that
+// explicitly select the microvm backend.
+type MicrovmSpec struct {
+	Runner           string `json:"runner"`
+	Shutdown         string `json:"shutdown"`
+	Virtiofsd        string `json:"virtiofsd"`
+	VirtiofsdSandbox string `json:"virtiofsdSandbox,omitempty"`
+	SSH              string `json:"ssh"`
+	SSHKeygen        string `json:"sshKeygen"`
+	User             string `json:"user"`
+	Workspace        string `json:"workspace"`
+}
+
 type Spec struct {
-	AppName        string   `json:"appName"`
-	Image          string   `json:"image"`
-	ImageStream    string   `json:"imageStream"`
-	Sleep          string   `json:"sleep"`
-	Init           string   `json:"init"`
-	SandboxPath    string   `json:"sandboxPath"`
-	NixpkgsPath    string   `json:"nixpkgsPath"`
-	MountsRO       []string `json:"mountsRO"`
-	MountsRW       []string `json:"mountsRW"`
-	MountsTry      []string `json:"mountsTry"`
-	MountsTryRO    []string `json:"mountsTryRO"`
-	EnvPass        []string `json:"envPass"`
-	EnvPrefixes    []string `json:"envPrefixes"`
-	EnvFile        string   `json:"envFile"`
-	ContainerFlags []string `json:"containerFlags"`
-	PromptSuffix   string   `json:"promptSuffix"`
-	Shell          string   `json:"shell,omitempty"`
+	Backend        string       `json:"backend,omitempty"`
+	Microvm        *MicrovmSpec `json:"microvm,omitempty"`
+	AppName        string       `json:"appName"`
+	Image          string       `json:"image"`
+	ImageStream    string       `json:"imageStream"`
+	Sleep          string       `json:"sleep"`
+	Init           string       `json:"init"`
+	SandboxPath    string       `json:"sandboxPath"`
+	NixpkgsPath    string       `json:"nixpkgsPath"`
+	MountsRO       []string     `json:"mountsRO"`
+	MountsRW       []string     `json:"mountsRW"`
+	MountsTry      []string     `json:"mountsTry"`
+	MountsTryRO    []string     `json:"mountsTryRO"`
+	EnvPass        []string     `json:"envPass"`
+	EnvPrefixes    []string     `json:"envPrefixes"`
+	EnvFile        string       `json:"envFile"`
+	ContainerFlags []string     `json:"containerFlags"`
+	PromptSuffix   string       `json:"promptSuffix"`
+	Shell          string       `json:"shell,omitempty"`
+}
+
+// BackendName returns the selected backend, defaulting to Podman for specs
+// written before backend selection existed.
+func (s Spec) BackendName() string {
+	if s.Backend == "" {
+		return "podman"
+	}
+	return s.Backend
 }
 
 // Load reads the embedded spec of one box. The box name selects the file

@@ -1,10 +1,15 @@
 # Smoke-evaluates nix/home.nix without home-manager: stubs the HM options the
 # module touches, then checks enable/boxes/podman/assertion behavior. Fails
 # evaluation if any expectation mismatches.
-{ pkgs }:
+{
+  pkgs,
+  microvm,
+  module,
+  injectMicrovm,
+  name,
+}:
 let
   lib = pkgs.lib;
-  module = import ../home.nix;
   stubs = {
     options = {
       home.packages = lib.mkOption {
@@ -49,7 +54,10 @@ let
         stubs
         extra
       ];
-      specialArgs = { inherit pkgs; };
+      specialArgs = {
+        inherit pkgs;
+      }
+      // lib.optionalAttrs injectMicrovm { inherit microvm; };
     };
   ok = evalWith {
     bsb.enable = true;
@@ -79,6 +87,17 @@ let
       }).config.assertions;
   spec = ok.config.bsb.boxes.test-box.spec;
   plainSpec = ok.config.bsb.boxes.plain-box.spec;
+  microvmEval =
+    if microvm == null || !pkgs.stdenv.hostPlatform.isLinux then
+      null
+    else
+      evalWith {
+        bsb.enable = true;
+        bsb.boxes.microvm-box = {
+          backend = "microvm";
+        };
+      };
+  microvmBox = if microvmEval == null then null else microvmEval.config.bsb.boxes.microvm-box;
   globalShellBoxes =
     (evalWith {
       bsb.shell = pkgs.zsh;
@@ -135,6 +154,19 @@ let
     globalShellInherited = globalShellBoxes.inherit-shell.spec.shell;
     globalShellOverridden = globalShellBoxes.override-shell.spec.shell;
     specHasNoLabel = !(spec ? label);
+    microvmBackend = if microvmBox == null then "unused" else microvmBox.spec.backend;
+    microvmRunnerPresent = microvmBox == null || microvmBox.spec.microvm.runner != "";
+    microvmGcRootPresent = microvmBox == null || microvmBox.microvmGcRoot != null;
+    microvmMountsEmpty =
+      microvmBox == null
+      || (
+        microvmBox.spec.mountsRO == [ ]
+        && microvmBox.spec.mountsRW == [ ]
+        && microvmBox.spec.mountsTry == [ ]
+        && microvmBox.spec.mountsTryRO == [ ]
+      );
+    microvmPodmanDisabled = microvmEval == null || !microvmEval.config.services.podman.enable;
+    microvmHomePackages = microvmEval == null || builtins.length microvmEval.config.home.packages == 2;
     specEnvPrefixes = spec.envPrefixes;
     specEnvFile = spec.envFile;
     plainEnvFileEmpty = plainSpec.envFile == "";
@@ -177,6 +209,12 @@ let
     globalShellInherited = lib.getExe pkgs.zsh;
     globalShellOverridden = lib.getExe pkgs.fish;
     specHasNoLabel = true;
+    microvmBackend = if microvmEval == null then "unused" else "microvm";
+    microvmRunnerPresent = true;
+    microvmGcRootPresent = true;
+    microvmMountsEmpty = true;
+    microvmPodmanDisabled = true;
+    microvmHomePackages = true;
     specEnvPrefixes = [ "BSB_*" ];
     specEnvFile = "/run/secrets/box-env";
     plainEnvFileEmpty = true;
@@ -218,13 +256,23 @@ let
     resetDropsDefaults = true;
   };
   mismatches = lib.filterAttrs (k: _: results.${k} != expected.${k}) expected;
+  microvmCheck =
+    if microvmBox == null then
+      ""
+    else
+      ''
+        test -x '${microvmBox.spec.microvm.runner}'
+        test -x '${microvmBox.spec.microvm.ssh}'
+        test -x '${microvmBox.spec.microvm.virtiofsd}'
+      '';
 in
 if mismatches == { } then
-  pkgs.runCommand "bsb-home-module-smoke" { } ''
+  pkgs.runCommand name { } ''
     test -x '${spec.sandboxPath}/fish'
     test -x '${plainSpec.sandboxPath}/bash'
     test -x '${globalShellBoxes.inherit-shell.spec.sandboxPath}/zsh'
     test -x '${globalShellBoxes.override-shell.spec.sandboxPath}/fish'
+    ${microvmCheck}
     echo '${builtins.toJSON results}' > "$out"
   ''
 else
