@@ -26,7 +26,7 @@ let
             microvm = {
               hypervisor = "qemu";
               optimize.enable = false;
-              qemu.serialConsole = false;
+              qemu.serialConsole = true;
               socket = "qmp.sock";
               vcpu = 2;
               mem = 1024;

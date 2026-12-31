@@ -682,6 +682,39 @@ func TestUpRetriesReadinessExit1(t *testing.T) {
 	}
 }
 
+func TestDefaultSSHProbeTiming(t *testing.T) {
+	launcher, err := New(NewStore(t.TempDir()), newFakeExecutor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launcher.RetryInterval != 2*time.Second {
+		t.Fatalf("RetryInterval = %v, want 2s", launcher.RetryInterval)
+	}
+	if launcher.SSHProbeTimeout != 5*time.Second {
+		t.Fatalf("SSHProbeTimeout = %v, want 5s", launcher.SSHProbeTimeout)
+	}
+}
+
+func TestUpTimeoutIncludesSSHStderr(t *testing.T) {
+	launcher, executor, _ := newTestLauncher(t)
+	launcher.BootTimeout = 20 * time.Millisecond
+	executor.sshReadyErr = exec.Command("sh", "-c", "exit 255").Run()
+	executor.runHook = func(config ProcessConfig) {
+		if config.Name == "/ssh" && config.Stderr != nil {
+			_, _ = config.Stderr.Write([]byte("Not allowed at this time\n"))
+		}
+	}
+	_, err := launcher.Up(context.Background(), testUpRequest("rev1"))
+	if err == nil {
+		t.Fatal("Up() unexpectedly succeeded")
+	}
+	for _, want := range []string{"exit status 255", "Not allowed at this time"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Up() error = %v, want text %q", err, want)
+		}
+	}
+}
+
 func TestExecMapsSignalExit(t *testing.T) {
 	launcher, executor, _ := newTestLauncher(t)
 	request := testUpRequest("rev1")

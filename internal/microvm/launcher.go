@@ -1,6 +1,7 @@
 package microvm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,9 +52,9 @@ func New(store *Store, executor Executor) (*Launcher, error) {
 		Stdout:          os.Stdout,
 		Stderr:          os.Stderr,
 		BootTimeout:     90 * time.Second,
-		RetryInterval:   250 * time.Millisecond,
+		RetryInterval:   2 * time.Second,
 		ShutdownTimeout: 10 * time.Second,
-		SSHProbeTimeout: 2 * time.Second,
+		SSHProbeTimeout: 5 * time.Second,
 		AllocatePort:    freePort,
 		Alive:           Alive,
 		Terminate:       Terminate,
@@ -299,15 +300,24 @@ func (l *Launcher) waitSocket(ctx context.Context, path string, process Process)
 	}
 }
 
+func withSSHStderr(err error, stderr string) error {
+	if stderr == "" {
+		return err
+	}
+	return fmt.Errorf("%w (last SSH error: %s)", err, stderr)
+}
+
 func (l *Launcher) waitSSH(ctx context.Context, instance Instance, process Process) error {
 	deadline := time.Now().Add(l.BootTimeout)
+	lastSSHStderr := ""
 	for {
 		config, configErr := l.sshConfig(instance, readinessCommand(instance), ExecOptions{})
 		if configErr != nil {
 			return configErr
 		}
+		var stderr bytes.Buffer
 		config.Stdout = io.Discard
-		config.Stderr = io.Discard
+		config.Stderr = &stderr
 		config.Stdin = nil
 		runCtx, cancel := context.WithTimeout(ctx, l.SSHProbeTimeout)
 		err := l.Executor.Run(runCtx, config)
@@ -315,6 +325,10 @@ func (l *Launcher) waitSSH(ctx context.Context, instance Instance, process Proce
 		cancel()
 		if err == nil {
 			return nil
+		}
+		lastSSHStderr = strings.TrimSpace(stderr.String())
+		if len(lastSSHStderr) > 4096 {
+			lastSSHStderr = lastSSHStderr[len(lastSSHStderr)-4096:]
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -330,10 +344,12 @@ func (l *Launcher) waitSSH(ctx context.Context, instance Instance, process Proce
 			if probeErr == nil && errors.As(err, &exitErr) {
 				code := exitErr.ExitCode()
 				if code > 0 && code != 255 {
-					return fmt.Errorf("microvm: timeout waiting for SSH readiness (workspace must be writable and /nix/store readable): %w", err)
+					readinessErr := fmt.Errorf("microvm: timeout waiting for SSH readiness (workspace must be writable and /nix/store readable): %w", err)
+					return withSSHStderr(readinessErr, lastSSHStderr)
 				}
 			}
-			return fmt.Errorf("microvm: timeout waiting for SSH: %w", err)
+			timeoutErr := fmt.Errorf("microvm: timeout waiting for SSH: %w", err)
+			return withSSHStderr(timeoutErr, lastSSHStderr)
 		}
 		select {
 		case <-ctx.Done():
