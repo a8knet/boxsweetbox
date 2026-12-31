@@ -72,6 +72,9 @@ let
             users.groups.users.gid = gid;
             users.users.${userName} = {
               isNormalUser = true;
+              # OpenSSH rejects "!" accounts with UsePAM=no; "*" disables
+              # password login without marking the account as locked.
+              hashedPassword = "*";
               inherit uid;
               group = "users";
               home = guestHome;

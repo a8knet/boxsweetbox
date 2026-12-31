@@ -272,10 +272,19 @@ let
     resetDropsDefaults = true;
   };
   mismatches = lib.filterAttrs (k: _: results.${k} != expected.${k}) expected;
+  # Inspect generated account and SSH artifacts as well as executable paths.
   microvmCheck = ''
     test -x '${microvmBox.spec.microvm.runner}'
     test -x '${microvmBox.spec.microvm.ssh}'
     test -x '${microvmBox.spec.microvm.virtiofsd}'
+    runner='${microvmBox.spec.microvm.runner}'
+    system_init=$(grep -o 'init=/nix/store/[^ ]*/init' "$runner" | head -n 1 | cut -d= -f2)
+    system_dir=$(dirname "$system_init")
+    users_json=$(grep -o '/nix/store/[^ ]*-users-groups.json' "$system_dir/activate" | head -n 1)
+    grep -q '"hashedPassword":[[:space:]]*"\*"' "$users_json"
+    grep -q '^PasswordAuthentication no$' "$system_dir/etc/ssh/sshd_config"
+    grep -q '^KbdInteractiveAuthentication no$' "$system_dir/etc/ssh/sshd_config"
+    grep -q '^UsePAM no$' "$system_dir/etc/ssh/sshd_config"
   '';
 in
 if mismatches == { } then
