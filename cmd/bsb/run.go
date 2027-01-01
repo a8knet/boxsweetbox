@@ -475,6 +475,101 @@ type lsRow struct {
 	hasMeta  bool
 }
 
+const lsFilterFieldList = "box, name, backend, status, detail, project, revision"
+
+type lsFilter struct {
+	field  string
+	value  string
+	negate bool
+}
+
+func parseLsFilters(raw []string) ([]lsFilter, error) {
+	filters := make([]lsFilter, 0, len(raw))
+	for _, value := range raw {
+		filter, err := parseLsFilter(value)
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, filter)
+	}
+	return filters, nil
+}
+
+func parseLsFilter(raw string) (lsFilter, error) {
+	raw = strings.TrimSpace(raw)
+	equals := strings.IndexByte(raw, '=')
+	if equals <= 0 {
+		return lsFilter{}, fmt.Errorf("invalid --filter %q: want field=value or field!=value", raw)
+	}
+	field := strings.TrimSpace(raw[:equals])
+	negate := strings.HasSuffix(field, "!")
+	if negate {
+		field = strings.TrimSpace(strings.TrimSuffix(field, "!"))
+	}
+	field = strings.ToLower(field)
+	if field == "" || strings.ContainsAny(field, "=!") {
+		return lsFilter{}, fmt.Errorf("invalid --filter %q: want field=value or field!=value", raw)
+	}
+	if _, ok := lsFilterValue(lsRow{}, field); !ok {
+		return lsFilter{}, fmt.Errorf("unsupported --filter field %q (want %s)", field, lsFilterFieldList)
+	}
+	return lsFilter{field: field, value: strings.TrimSpace(raw[equals+1:]), negate: negate}, nil
+}
+
+func lsFilterValue(row lsRow, field string) (string, bool) {
+	switch field {
+	case "box":
+		return row.Box, true
+	case "name":
+		return row.Name, true
+	case "backend":
+		return row.Backend, true
+	case "status":
+		return row.Status, true
+	case "detail":
+		return row.Detail, true
+	case "project":
+		return row.Project, true
+	case "revision":
+		return row.Revision, true
+	default:
+		return "", false
+	}
+}
+
+func (f lsFilter) matches(row lsRow) bool {
+	value, ok := lsFilterValue(row, f.field)
+	if !ok {
+		return false
+	}
+	equal := value == f.value
+	if f.negate {
+		return !equal
+	}
+	return equal
+}
+
+// filterLsRows keeps rows matching every filter, preserving their order.
+func filterLsRows(rows []lsRow, filters []lsFilter) []lsRow {
+	if len(filters) == 0 {
+		return rows
+	}
+	filtered := make([]lsRow, 0, len(rows))
+	for _, row := range rows {
+		matches := true
+		for _, filter := range filters {
+			if !filter.matches(row) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered
+}
+
 // normalizeStatus maps a backend's structured state to the shared ls status set.
 func normalizeStatus(state string) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
@@ -581,7 +676,7 @@ func renderLsFormat(out io.Writer, tmpl *template.Template, rows []lsRow) error 
 // runLs lists the box's started containers with their meta, all from one
 // podman call. Format errors are usage errors; query failures return wrapped
 // errors so the outer CLI boundary prints them once.
-func runLs(r *runner, box, format string) error {
+func runLs(r *runner, box, format string, filters []lsFilter) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
@@ -590,7 +685,7 @@ func runLs(r *runner, box, format string) error {
 	if err != nil {
 		return fmt.Errorf("list containers for box %s: %w", box, err)
 	}
-	rows := parseLsRows(raw)
+	rows := filterLsRows(parseLsRows(raw), filters)
 	if tmpl == nil {
 		renderLs(r.out, rows)
 		return nil
@@ -603,7 +698,7 @@ func runLs(r *runner, box, format string) error {
 
 // runLsAll lists every bsb-managed container. Its default output remains
 // compact "box container" lines; --format exposes the same rows as runLs.
-func runLsAll(r *runner, format string) error {
+func runLsAll(r *runner, format string, filters []lsFilter) error {
 	tmpl, err := parseLsFormat(format)
 	if err != nil {
 		return usageError{err}
@@ -612,7 +707,7 @@ func runLsAll(r *runner, format string) error {
 	if err != nil {
 		return fmt.Errorf("list all containers: %w", err)
 	}
-	rows := parseLsRows(raw)
+	rows := filterLsRows(parseLsRows(raw), filters)
 	if tmpl == nil {
 		for _, row := range rows {
 			fmt.Fprintf(r.out, "%s %s\n", row.Box, row.Name)

@@ -508,17 +508,27 @@ const lsFormatHelp = "With --format, evaluate a Go template once per container. 
 
 const lsFormatFlagHelp = "Go template per container; json helper emits JSON Lines"
 
+const lsFilterFlagHelp = "filter rows by field=value or field!=value (repeatable)"
+
+const lsFilterHelp = "With --filter, keep rows matching field=value or field!=value. Supported fields: " +
+	lsFilterFieldList + ". Repeat --filter to require all conditions. Values are exact and case-sensitive; empty fields match !=."
+
 func newLsCmd(opts *cliOptions) *cobra.Command {
 	var format string
+	var filterArgs []string
 	cmd := &cobra.Command{
 		Use:   "ls [box|all]",
 		Short: "List started containers",
 		Long: "List every bsb container as compact box-and-name lines by default. " +
 			"With a box, list that box's containers in detailed blocks with name, project dir, mounts with modes, " +
-			"and packages read from each container's meta label. With all, use the default compact output.\n\n" + lsFormatHelp,
+			"and packages read from each container's meta label. With all, use the default compact output.\n\n" + lsFormatHelp + "\n\n" + lsFilterHelp,
 		Args:              usageArgs(cobra.MatchAll(cobra.MaximumNArgs(1), validateLsArg)),
 		ValidArgsFunction: completeLsArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			filters, err := parseLsFilters(filterArgs)
+			if err != nil {
+				return usageError{err}
+			}
 			all := len(args) == 0 || args[0] == "all"
 			box := ""
 			if !all {
@@ -528,23 +538,24 @@ func newLsCmd(opts *cliOptions) *cobra.Command {
 				}
 			}
 			if opts.backend == backendMicrovm {
-				return runMicrovmLs(cmd, box, format, all)
+				return runMicrovmLs(cmd, box, format, all, filters)
 			}
 			selected, err := microvmAnySelected(cmd, opts)
 			if err != nil {
 				return err
 			}
 			if selected {
-				return runAutoLs(cmd, opts, box, format, all)
+				return runAutoLs(cmd, opts, box, format, all, filters)
 			}
 			r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 			if all {
-				return runLsAll(r, format)
+				return runLsAll(r, format, filters)
 			}
-			return runLs(r, box, format)
+			return runLs(r, box, format, filters)
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", "", lsFormatFlagHelp)
+	cmd.Flags().StringArrayVar(&filterArgs, "filter", nil, lsFilterFlagHelp)
 	return cmd
 }
 

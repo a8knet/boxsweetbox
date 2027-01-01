@@ -420,7 +420,7 @@ func TestHelp(t *testing.T) {
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
-		"ls [box|all]", "--format", ".Box", ".Backend", ".Status", ".Detail", ".Mounts", "{{json .}}", "JSON Lines",
+		"ls [box|all]", "--format", "--filter", "field=value", "field!=value", ".Box", ".Backend", ".Status", ".Detail", ".Mounts", "{{json .}}", "JSON Lines",
 		"running, stopped, paused, or unknown", "compact box-and-name lines by default", "detailed blocks", "With all",
 	} {
 		if !strings.Contains(normalized, want) {
@@ -569,6 +569,34 @@ exit 99
 			want: box + " " + name + "\nother bsb-other-old-c0ffee00\n", wantQuery: true,
 		},
 		{
+			name: "status filter", rows: twoRows, args: []string{"ls", "all", "--filter", "status=running"},
+			want: box + " " + name + "\n", wantQuery: true,
+		},
+		{
+			name: "negated status filter", rows: twoRows, args: []string{"ls", "all", "--filter", "status!=running"},
+			want: "other bsb-other-old-c0ffee00\n", wantQuery: true,
+		},
+		{
+			name: "repeated filters", rows: twoRows,
+			args:      []string{"ls", "all", "--filter", "status=running", "--filter", "box=other"},
+			want:      "",
+			wantQuery: true,
+		},
+		{
+			name: "filter with format", rows: twoRows,
+			args:      []string{"ls", "all", "--format", "{{.Name}}", "--filter", "status=running"},
+			want:      name + "\n",
+			wantQuery: true,
+		},
+		{
+			name: "invalid filter", rows: oneRow, args: []string{"ls", "all", "--filter", "status"},
+			wantCode: 2, wantErr: "invalid --filter",
+		},
+		{
+			name: "unknown filter field", rows: oneRow, args: []string{"ls", "all", "--filter", "unknown=value"},
+			wantCode: 2, wantErr: "unsupported --filter field",
+		},
+		{
 			name: "all custom fields", rows: twoRows,
 			args:      []string{"ls", "all", "--format", "{{.Box}} {{.Name}} {{.Status}} {{.Detail}}"},
 			want:      box + " " + name + " running Up 2 hours\nother bsb-other-old-c0ffee00 stopped Exited (0) 3 days ago\n",
@@ -624,7 +652,7 @@ exit 99
 				t.Errorf("box listing lost box filter:\n%s", calls)
 			}
 			if !tc.wantQuery && len(calls) != 0 {
-				t.Errorf("invalid template ran podman:\n%s", calls)
+				t.Errorf("invalid input ran podman:\n%s", calls)
 			}
 		})
 	}
@@ -775,8 +803,10 @@ func TestFlagScoping(t *testing.T) {
 		}
 	}
 	lsCmd := findSub(t, root, "ls")
-	if lsCmd.Flags().Lookup("format") == nil {
-		t.Error("ls missing flag --format")
+	for _, flag := range []string{"format", "filter"} {
+		if lsCmd.Flags().Lookup(flag) == nil {
+			t.Errorf("ls missing flag --%s", flag)
+		}
 	}
 	if lsCmd.ValidArgsFunction == nil {
 		t.Error("ls missing selector completion")

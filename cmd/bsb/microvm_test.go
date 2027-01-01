@@ -301,7 +301,7 @@ func TestRunAutoLsListsMicrovmWhenPodmanFails(t *testing.T) {
 	var out, errOut bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&errOut)
-	if err := runAutoLs(cmd, &cliOptions{}, "", "", true); err != nil {
+	if err := runAutoLs(cmd, &cliOptions{}, "", "", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "demo "+name) {
@@ -327,7 +327,7 @@ exit 99
 	cmd := newRootCmd()
 	var out bytes.Buffer
 	cmd.SetOut(&out)
-	if err := runAutoLs(cmd, &cliOptions{}, "", "{{json .}}", true); err != nil {
+	if err := runAutoLs(cmd, &cliOptions{}, "", "{{json .}}", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -351,6 +351,56 @@ exit 99
 		if row != want {
 			t.Errorf("row %d = %+v, want %+v: %s", i, row, want, lines[i])
 		}
+	}
+	for _, tc := range []struct {
+		name   string
+		filter lsFilter
+		want   string
+	}{
+		{name: "running", filter: lsFilter{field: "status", value: "running"}, want: "podman"},
+		{name: "negated running", filter: lsFilter{field: "status", value: "running", negate: true}, want: "microvm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var filteredOut bytes.Buffer
+			filteredCmd := newRootCmd()
+			filteredCmd.SetOut(&filteredOut)
+			if err := runAutoLs(filteredCmd, &cliOptions{}, "", "{{json .}}", true, []lsFilter{tc.filter}); err != nil {
+				t.Fatal(err)
+			}
+			if filteredOut.Len() == 0 {
+				t.Fatal("filtered listing is empty, want one row")
+			}
+			filteredLines := strings.Split(strings.TrimSpace(filteredOut.String()), "\n")
+			if len(filteredLines) != 1 {
+				t.Fatalf("filtered JSON lines = %d, want 1: %q", len(filteredLines), filteredOut.String())
+			}
+			var row jsonRow
+			if err := json.Unmarshal([]byte(filteredLines[0]), &row); err != nil {
+				t.Fatal(err)
+			}
+			if row.Backend != tc.want {
+				t.Errorf("filtered backend = %q, want %q", row.Backend, tc.want)
+			}
+		})
+	}
+}
+
+func TestMicrovmLsFilterCommand(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	createCLIMicrovmInstance(t, name)
+	out, err := execRoot(t, "--backend", "microvm", "ls", "all", "--filter", "status=running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "" {
+		t.Errorf("running filter output = %q, want empty", out)
+	}
+	out, err = execRoot(t, "--backend", "microvm", "ls", "all", "--filter", "status!=running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, name) {
+		t.Errorf("negated filter output = %q, want %s", out, name)
 	}
 }
 

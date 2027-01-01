@@ -1644,6 +1644,82 @@ func TestNormalizeStatus(t *testing.T) {
 	}
 }
 
+func TestParseLsFilters(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    lsFilter
+		wantErr string
+	}{
+		{name: "equality", raw: "status=running", want: lsFilter{field: "status", value: "running"}},
+		{name: "negation", raw: "status!=running", want: lsFilter{field: "status", value: "running", negate: true}},
+		{name: "field case and whitespace", raw: " STATUS = running ", want: lsFilter{field: "status", value: "running"}},
+		{name: "value with spaces", raw: "detail=Up 2 hours", want: lsFilter{field: "detail", value: "Up 2 hours"}},
+		{name: "value with equals", raw: "project=/tmp/a=b", want: lsFilter{field: "project", value: "/tmp/a=b"}},
+		{name: "empty value", raw: "project=", want: lsFilter{field: "project"}},
+		{name: "empty input", raw: "", wantErr: "invalid --filter"},
+		{name: "missing operator", raw: "status", wantErr: "invalid --filter"},
+		{name: "missing field", raw: "=running", wantErr: "invalid --filter"},
+		{name: "invalid field", raw: "status!foo=running", wantErr: "invalid --filter"},
+		{name: "unknown field", raw: "unknown=value", wantErr: "unsupported --filter field"},
+		{name: "collection field", raw: "packages=curl", wantErr: "unsupported --filter field"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			filters, err := parseLsFilters([]string{tc.raw})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseLsFilters() error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(filters) != 1 || filters[0] != tc.want {
+				t.Errorf("parseLsFilters() = %+v, want %+v", filters, []lsFilter{tc.want})
+			}
+		})
+	}
+}
+
+func TestFilterLsRows(t *testing.T) {
+	rows := []lsRow{
+		{Box: "vibe", Name: "one", Backend: "podman", Status: "running", Detail: "Up", Project: "/p"},
+		{Box: "other", Name: "two", Backend: "microvm", Status: "stopped", Detail: "Exited"},
+		{Box: "vibe", Name: "three", Backend: "microvm", Status: "running"},
+	}
+	cases := []struct {
+		name string
+		raw  []string
+		want []string
+	}{
+		{name: "no filters", want: []string{"one", "two", "three"}},
+		{name: "status", raw: []string{"status=running"}, want: []string{"one", "three"}},
+		{name: "negated status", raw: []string{"status!=running"}, want: []string{"two"}},
+		{name: "repeated filters", raw: []string{"status=running", "backend=podman"}, want: []string{"one"}},
+		{name: "empty equality", raw: []string{"detail="}, want: []string{"three"}},
+		{name: "empty inequality", raw: []string{"detail!=Up"}, want: []string{"two", "three"}},
+		{name: "value case is exact", raw: []string{"status=Running"}, want: []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			filters, err := parseLsFilters(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			filtered := filterLsRows(rows, filters)
+			names := make([]string, 0, len(filtered))
+			for _, row := range filtered {
+				names = append(names, row.Name)
+			}
+			if !reflect.DeepEqual(names, tc.want) {
+				t.Errorf("filterLsRows() names = %v, want %v", names, tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderLs(t *testing.T) {
 	rows := []lsRow{
 		{

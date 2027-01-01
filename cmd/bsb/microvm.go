@@ -287,7 +287,7 @@ func renderMicrovmRows(cmd *cobra.Command, rows []lsRow, format string, all bool
 	return nil
 }
 
-func runMicrovmLs(cmd *cobra.Command, box, format string, all bool) error {
+func runMicrovmLs(cmd *cobra.Command, box, format string, all bool, filters []lsFilter) error {
 	launcher, err := microvmLauncherFactory(cmd)
 	if err != nil {
 		return err
@@ -296,12 +296,12 @@ func runMicrovmLs(cmd *cobra.Command, box, format string, all bool) error {
 	if err != nil {
 		return err
 	}
-	return renderMicrovmRows(cmd, rows, format, all)
+	return renderMicrovmRows(cmd, filterLsRows(rows, filters), format, all)
 }
 
 // runAutoLs adds microvm rows to the existing Podman query without changing
 // the Podman-only path used when no microvm instances exist.
-func runAutoLs(cmd *cobra.Command, opts *cliOptions, box, format string, all bool) error {
+func runAutoLs(cmd *cobra.Command, opts *cliOptions, box, format string, all bool, filters []lsFilter) error {
 	r := opts.newRunner(cmd.OutOrStdout(), cmd.ErrOrStderr())
 	var rows []lsRow
 	var queryErr error
@@ -333,9 +333,9 @@ func runAutoLs(cmd *cobra.Command, opts *cliOptions, box, format string, all boo
 			return queryErr
 		}
 		fmt.Fprintf(cmd.ErrOrStderr(), "%s: warning: %v; listing microvm instances only\n", prog, queryErr)
-		return renderMicrovmRows(cmd, extra, format, all)
+		return renderMicrovmRows(cmd, filterLsRows(extra, filters), format, all)
 	}
-	return renderMicrovmRows(cmd, append(rows, extra...), format, all)
+	return renderMicrovmRows(cmd, filterLsRows(append(rows, extra...), filters), format, all)
 }
 
 func runMicrovmDownAll(cmd *cobra.Command, opts *cliOptions) error {
