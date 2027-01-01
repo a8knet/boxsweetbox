@@ -181,17 +181,17 @@ func TestResolveContainerRef(t *testing.T) {
 	}{
 		{
 			name: "unique suffix", ref: "e5f6a7b8",
-			raw: other + "\tvibe\t<no value>\tUp\n", wantName: other,
+			raw: other + "\tvibe\t<no value>\trunning\tUp\n", wantName: other,
 		},
 		{
 			name: "no match",
-			raw:  other + "\tvibe\t<no value>\tUp\n",
+			raw:  other + "\tvibe\t<no value>\trunning\tUp\n",
 			want: errorResult{code: 2, message: "no container matching \"deadbeef\""},
 		},
 		{
 			name: "ambiguous ref",
-			raw: "bsb-vibe-a-deadbeef\tvibe\t<no value>\tUp\n" +
-				"bsb-opencode-b-deadbeef\topencode\t<no value>\tUp\n",
+			raw: "bsb-vibe-a-deadbeef\tvibe\t<no value>\trunning\tUp\n" +
+				"bsb-opencode-b-deadbeef\topencode\t<no value>\trunning\tUp\n",
 			want: errorResult{code: 2, message: "ambiguous ref \"deadbeef\", matches: " +
 				"bsb-vibe-a-deadbeef, bsb-opencode-b-deadbeef"},
 		},
@@ -225,7 +225,7 @@ func TestResolveContainerRef(t *testing.T) {
 
 func TestRunDown(t *testing.T) {
 	const name = "bsb-vibe-a-deadbeef"
-	row := name + "\tvibe\t<no value>\tUp\n"
+	row := name + "\tvibe\t<no value>\trunning\tUp\n"
 	cases := []struct {
 		name        string
 		raw         string
@@ -237,7 +237,7 @@ func TestRunDown(t *testing.T) {
 	}{
 		{name: "success", raw: row, wantRemoval: true},
 		{
-			name: "no match", raw: "bsb-vibe-other-e5f6a7b8\tvibe\t<no value>\tUp\n",
+			name: "no match", raw: "bsb-vibe-other-e5f6a7b8\tvibe\t<no value>\trunning\tUp\n",
 			want: errorResult{code: 2, message: "no container matching \"deadbeef\""},
 		},
 		{
@@ -452,7 +452,7 @@ func TestRunDownAll(t *testing.T) {
 					}
 					var rows strings.Builder
 					for _, name := range strings.Fields(tc.raw) {
-						fmt.Fprintf(&rows, "%s\tvibe\t<no value>\tUp\n", name)
+						fmt.Fprintf(&rows, "%s\tvibe\t<no value>\trunning\tUp\n", name)
 					}
 					return rows.String(), tc.queryErr
 				},
@@ -501,7 +501,7 @@ func TestRunDownAll(t *testing.T) {
 
 func TestRunEnterErrors(t *testing.T) {
 	const name = "bsb-vibe-proj-1de05146"
-	row := name + "\tvibe\t<no value>\tUp\n"
+	row := name + "\tvibe\t<no value>\trunning\tUp\n"
 	_, decodeErr := meta.Decode("not-json")
 	if decodeErr == nil {
 		t.Fatal("malformed meta unexpectedly decoded")
@@ -592,7 +592,7 @@ func TestRunEnterUsesInjectedOutputTTY(t *testing.T) {
 				errOut: &errOut,
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
-						return name + "\tvibe\t<no value>\tUp\n", nil
+						return name + "\tvibe\t<no value>\trunning\tUp\n", nil
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
 						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
@@ -646,7 +646,7 @@ func TestRunEnterShellSelection(t *testing.T) {
 				errOut: &bytes.Buffer{},
 				queryFn: func(args ...string) (string, error) {
 					if len(args) > 1 && args[0] == "container" && args[1] == "ls" {
-						return name + "\tvibe\t<no value>\tUp\n", nil
+						return name + "\tvibe\t<no value>\trunning\tUp\n", nil
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
 						if strings.Contains(strings.Join(args, " "), "bsb.meta") {
@@ -729,7 +729,7 @@ func TestRunExec(t *testing.T) {
 						if !slices.Contains(args, "label=app=bsb") {
 							t.Errorf("global resolution lost ownership filter: %v", args)
 						}
-						return name + "\tvibe\t<no value>\tUp 2 hours", tc.listErr
+						return name + "\tvibe\t<no value>\trunning\tUp 2 hours", tc.listErr
 					}
 					if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
 						return tc.running, tc.inspectErr
@@ -1578,15 +1578,16 @@ func TestParseLsRows(t *testing.T) {
 	}
 	// One decodable meta, one container without the label, and one malformed
 	// line. Valid rows keep their output order.
-	out := "bsb-vibe-proj-a1b2c3d4\tvibe\t" + metaJSON + "\tUp 2 hours\n" +
-		"bsb-opencode-old-c0ffee00\topencode\t<no value>\tExited (0) 3 days ago\n" +
+	out := "bsb-vibe-proj-a1b2c3d4\tvibe\t" + metaJSON + "\trunning\tUp 2 hours\n" +
+		"bsb-opencode-old-c0ffee00\topencode\t<no value>\texited\tExited (0) 3 days ago\n" +
 		"garbage line without tabs\n"
 	want := []lsRow{
 		{
 			Box:      "vibe",
 			Name:     "bsb-vibe-proj-a1b2c3d4",
 			Backend:  "podman",
-			Status:   "Up 2 hours",
+			Status:   "running",
+			Detail:   "Up 2 hours",
 			Project:  "/home/u/proj",
 			Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
 			Packages: []string{"curl", "jq"},
@@ -1597,7 +1598,8 @@ func TestParseLsRows(t *testing.T) {
 			Box:     "opencode",
 			Name:    "bsb-opencode-old-c0ffee00",
 			Backend: "podman",
-			Status:  "Exited (0) 3 days ago",
+			Status:  "stopped",
+			Detail:  "Exited (0) 3 days ago",
 		},
 	}
 	if rows := parseLsRows(out); !reflect.DeepEqual(rows, want) {
@@ -1605,9 +1607,9 @@ func TestParseLsRows(t *testing.T) {
 	}
 
 	// An empty label value still yields the row: the literal tabs are
-	// interior (status last), so TrimSpace in podman.Query cannot eat them.
-	want = []lsRow{{Box: "vibe", Name: "bsb-vibe-empty-deadbeef", Backend: "podman", Status: "Created"}}
-	if rows := parseLsRows("bsb-vibe-empty-deadbeef\tvibe\t\tCreated\n"); !reflect.DeepEqual(rows, want) {
+	// interior (raw status last), so TrimSpace in podman.Query cannot eat them.
+	want = []lsRow{{Box: "vibe", Name: "bsb-vibe-empty-deadbeef", Backend: "podman", Status: "stopped", Detail: "Created"}}
+	if rows := parseLsRows("bsb-vibe-empty-deadbeef\tvibe\t\tcreated\tCreated\n"); !reflect.DeepEqual(rows, want) {
 		t.Errorf("empty label: rows=%+v, want %+v", rows, want)
 	}
 
@@ -1616,11 +1618,38 @@ func TestParseLsRows(t *testing.T) {
 	}
 }
 
+func TestNormalizeStatus(t *testing.T) {
+	cases := []struct {
+		name  string
+		state string
+		want  string
+	}{
+		{name: "running", state: "running", want: "running"},
+		{name: "case and whitespace", state: " RUNNING ", want: "running"},
+		{name: "paused", state: "Paused", want: "paused"},
+		{name: "created", state: "created", want: "stopped"},
+		{name: "exited", state: "exited", want: "stopped"},
+		{name: "dead", state: "dead", want: "stopped"},
+		{name: "stopped", state: "stopped", want: "stopped"},
+		{name: "transitional", state: "restarting", want: "unknown"},
+		{name: "empty", state: "", want: "unknown"},
+		{name: "unrecognized", state: "mystery", want: "unknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeStatus(tc.state); got != tc.want {
+				t.Errorf("normalizeStatus(%q) = %q, want %q", tc.state, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderLs(t *testing.T) {
 	rows := []lsRow{
 		{
 			Name:    "bsb-vibe-proj-a1b2c3d4",
-			Status:  "Up 2 hours",
+			Status:  "running",
+			Detail:  "Up 2 hours",
 			Project: "/home/u/proj",
 			Mounts: []meta.Mount{
 				{Src: "/home/u/proj", Mode: "rw"},
@@ -1629,12 +1658,13 @@ func TestRenderLs(t *testing.T) {
 			Packages: []string{"curl", "jq"},
 			hasMeta:  true,
 		},
-		{Name: "bsb-vibe-old-c0ffee00", Status: "Exited (0) 3 days ago"},
+		{Name: "bsb-vibe-old-c0ffee00", Status: "stopped", Detail: "Exited (0) 3 days ago"},
 	}
 	var buf bytes.Buffer
 	renderLs(&buf, rows)
 	want := `bsb-vibe-proj-a1b2c3d4
-  status: Up 2 hours
+  status: running
+  detail: Up 2 hours
   project: /home/u/proj
   mounts:
     /home/u/proj (rw)
@@ -1642,7 +1672,8 @@ func TestRenderLs(t *testing.T) {
   packages: curl, jq
 
 bsb-vibe-old-c0ffee00
-  status: Exited (0) 3 days ago
+  status: stopped
+  detail: Exited (0) 3 days ago
   (no usable meta label)
 `
 	if buf.String() != want {
@@ -1652,11 +1683,17 @@ bsb-vibe-old-c0ffee00
 	// No packages line when the list is empty.
 	buf.Reset()
 	renderLs(&buf, []lsRow{{
-		Name: "bsb-vibe-proj-a1b2c3d4", Status: "Created", Project: "/p",
+		Name: "bsb-vibe-proj-a1b2c3d4", Status: "stopped", Detail: "Created", Project: "/p",
 		Mounts: []meta.Mount{{Src: "/p", Mode: "rw"}}, hasMeta: true,
 	}})
 	if strings.Contains(buf.String(), "packages") {
 		t.Errorf("renderLs printed a packages line for an empty list:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	renderLs(&buf, []lsRow{{Name: "bsb-microvm-one", Status: "running", Detail: "running"}})
+	if strings.Contains(buf.String(), "detail:") {
+		t.Errorf("renderLs repeated a detail identical to status:\n%s", buf.String())
 	}
 }
 
@@ -1694,11 +1731,11 @@ func TestParseLsFormat(t *testing.T) {
 func TestRenderLsFormat(t *testing.T) {
 	rows := []lsRow{
 		{
-			Box: "vibe", Name: "one", Backend: "podman", Status: "Up", Project: "/p",
+			Box: "vibe", Name: "one", Backend: "podman", Status: "running", Detail: "Up 2 hours", Project: "/p",
 			Mounts:   []meta.Mount{{Src: "/p", Mode: "rw"}, {Src: "/shared", Mode: "ro"}},
 			Packages: []string{"curl", "jq"}, Revision: "abc123", hasMeta: true,
 		},
-		{Box: "opencode", Name: "two", Backend: "microvm", Status: "Exited"},
+		{Box: "opencode", Name: "two", Backend: "microvm", Status: "stopped"},
 	}
 	cases := []struct {
 		name    string
@@ -1709,6 +1746,7 @@ func TestRenderLsFormat(t *testing.T) {
 		{name: "quiet names", format: "{{.Name}}", want: "one\ntwo\n"},
 		{name: "metadata fields", format: "{{.Box}}={{.Project}}", want: "vibe=/p\nopencode=\n"},
 		{name: "backend field", format: "{{.Backend}}", want: "podman\nmicrovm\n"},
+		{name: "status and detail", format: "{{.Status}}|{{.Detail}}", want: "running|Up 2 hours\nstopped|\n"},
 		{
 			name:   "mount range",
 			format: "{{range .Mounts}}{{.Src}} ({{.Mode}});{{end}}",
@@ -1717,10 +1755,10 @@ func TestRenderLsFormat(t *testing.T) {
 		{
 			name:   "json lines",
 			format: "{{json .}}",
-			want: "{\"box\":\"vibe\",\"name\":\"one\",\"backend\":\"podman\",\"status\":\"Up\",\"project\":\"/p\"," +
+			want: "{\"box\":\"vibe\",\"name\":\"one\",\"backend\":\"podman\",\"status\":\"running\",\"detail\":\"Up 2 hours\",\"project\":\"/p\"," +
 				"\"mounts\":[{\"src\":\"/p\",\"mode\":\"rw\"},{\"src\":\"/shared\",\"mode\":\"ro\"}]," +
 				"\"packages\":[\"curl\",\"jq\"],\"revision\":\"abc123\"}\n" +
-				"{\"box\":\"opencode\",\"name\":\"two\",\"backend\":\"microvm\",\"status\":\"Exited\"}\n",
+				"{\"box\":\"opencode\",\"name\":\"two\",\"backend\":\"microvm\",\"status\":\"stopped\"}\n",
 		},
 		{name: "existing trailing newline", format: "{{.Name}}{{\"\\n\"}}", want: "one\ntwo\n"},
 		{name: "unknown field", format: "{{.Missing}}", wantErr: "Missing"},
@@ -1758,11 +1796,11 @@ func TestParseContainerCompletions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := "bsb-vibe-proj-a1b2c3d4\t" + metaJSON + "\tUp 2 hours\n" +
-		"bsb-vibe-old-c0ffee00\t<no value>\tExited (0) 3 days ago\n" +
+	out := "bsb-vibe-proj-a1b2c3d4\t" + metaJSON + "\trunning\tUp 2 hours\n" +
+		"bsb-vibe-old-c0ffee00\t<no value>\texited\tExited (0) 3 days ago\n" +
 		"garbage line without tabs\n"
 
-	// both containers: the first with project+status, the second status-only
+	// Both containers retain raw status details: project+detail, then detail-only.
 	comps := parseContainerCompletions(out, "")
 	if len(comps) != 2 {
 		t.Fatalf("got %d completions, want 2: %v", len(comps), comps)

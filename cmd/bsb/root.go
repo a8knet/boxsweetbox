@@ -376,18 +376,18 @@ func completeDownArgs(cmd *cobra.Command, args []string, toComplete string) ([]s
 }
 
 // parseContainerCompletions turns podman container ls output in
-// psMetaFormat into completion candidates. The project and status form the
-// description; containers without decodable meta get the status alone.
+// psMetaFormat into completion candidates. The project and raw status detail
+// form the description; containers without decodable meta get the detail alone.
 func parseContainerCompletions(out, toComplete string) []string {
 	var comps []string
-	for _, row := range psRows(out, 3) {
-		name, metaJSON, status := row[0], row[1], row[2]
+	for _, row := range psRows(out, 4) {
+		name, metaJSON, detail := row[0], row[1], row[3]
 		if !strings.HasPrefix(name, toComplete) {
 			continue
 		}
-		desc := status
+		desc := detail
 		if m, err := meta.Decode(metaJSON); err == nil {
-			desc = m.Project + " (" + status + ")"
+			desc = m.Project + " (" + detail + ")"
 		}
 		comps = append(comps, cobra.CompletionWithDesc(name, desc))
 	}
@@ -500,7 +500,8 @@ func newExecCmd(opts *cliOptions) *cobra.Command {
 }
 
 const lsFormatHelp = "With --format, evaluate a Go template once per container. Fields: " +
-	".Box, .Name, .Backend, .Status, .Project, .Mounts (each with .Src and .Mode), .Packages, and .Revision. " +
+	".Box, .Name, .Backend, .Status, .Detail, .Project, .Mounts (each with .Src and .Mode), .Packages, and .Revision. " +
+	".Status is running, stopped, paused, or unknown; .Detail preserves the backend's raw status text. " +
 	"Containers without usable metadata have empty metadata fields. A newline is added when the " +
 	"template does not end with one. The json function emits one JSON object per container " +
 	"(JSON Lines), as in --format '{{json .}}'."

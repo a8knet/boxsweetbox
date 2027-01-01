@@ -420,8 +420,8 @@ func TestHelp(t *testing.T) {
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
-		"ls [box|all]", "--format", ".Box", ".Backend", ".Mounts", "{{json .}}", "JSON Lines",
-		"compact box-and-name lines by default", "detailed blocks", "With all",
+		"ls [box|all]", "--format", ".Box", ".Backend", ".Status", ".Detail", ".Mounts", "{{json .}}", "JSON Lines",
+		"running, stopped, paused, or unknown", "compact box-and-name lines by default", "detailed blocks", "With all",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("ls help missing %q:\n%s", want, out)
@@ -521,8 +521,8 @@ func TestLsFormatCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oneRow := name + "\t" + box + "\t" + metaJSON + "\tUp 2 hours"
-	twoRows := oneRow + "\nbsb-other-old-c0ffee00\tother\t<no value>\tExited (0) 3 days ago"
+	oneRow := name + "\t" + box + "\t" + metaJSON + "\trunning\tUp 2 hours"
+	twoRows := oneRow + "\nbsb-other-old-c0ffee00\tother\t<no value>\texited\tExited (0) 3 days ago"
 	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
   if [ "${FAKE_PODMAN_CODE:-0}" -ne 0 ]; then
     exit "$FAKE_PODMAN_CODE"
@@ -547,7 +547,7 @@ exit 99
 	}{
 		{
 			name: "box default", rows: oneRow, args: []string{"ls", box},
-			want:      name + "\n  status: Up 2 hours\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
+			want:      name + "\n  status: running\n  detail: Up 2 hours\n  project: /home/u/proj\n  mounts:\n    /home/u/proj (rw)\n  packages: curl, jq\n",
 			wantQuery: true, wantBoxFilter: true,
 		},
 		{
@@ -570,8 +570,8 @@ exit 99
 		},
 		{
 			name: "all custom fields", rows: twoRows,
-			args:      []string{"ls", "all", "--format", "{{.Box}} {{.Name}} {{.Status}}"},
-			want:      box + " " + name + " Up 2 hours\nother bsb-other-old-c0ffee00 Exited (0) 3 days ago\n",
+			args:      []string{"ls", "all", "--format", "{{.Box}} {{.Name}} {{.Status}} {{.Detail}}"},
+			want:      box + " " + name + " running Up 2 hours\nother bsb-other-old-c0ffee00 stopped Exited (0) 3 days ago\n",
 			wantQuery: true,
 		},
 		{
@@ -680,7 +680,7 @@ func TestGlobalRefCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := name + "\t" + metaJSON + "\tUp 2 hours\n" + other + "\t<no value>\tExited (0) 3 days ago"
+	rows := name + "\t" + metaJSON + "\trunning\tUp 2 hours\n" + other + "\t<no value>\texited\tExited (0) 3 days ago"
 	log := installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
   printf '%s\n' "$FAKE_COMPLETION_ROWS"
   exit 0
@@ -837,7 +837,7 @@ else
   exit 99
 fi
 `)
-	t.Setenv("FAKE_LS_ROW", name+"\t"+box+"\t<no value>\tUp 2 hours")
+	t.Setenv("FAKE_LS_ROW", name+"\t"+box+"\t<no value>\trunning\tUp 2 hours")
 	for _, tc := range []struct {
 		name         string
 		code         string
@@ -897,7 +897,7 @@ fi
 exit 99
 `)
 	t.Run("down suffix uses global ownership and exact name", func(t *testing.T) {
-		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t<no value>\tUp 2 hours\nbsb-other-other-e5f6a7b8\tother\t<no value>\tExited")
+		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t<no value>\trunning\tUp 2 hours\nbsb-other-other-e5f6a7b8\tother\t<no value>\texited\tExited")
 		t.Setenv("BSB_APP", "stale")
 		loaded, loadErr := spec.Load(box)
 		if loadErr != nil {
@@ -915,7 +915,7 @@ exit 99
 		}
 	})
 	t.Run("down rejects cross box ambiguity", func(t *testing.T) {
-		t.Setenv("FAKE_LS_ROWS", "bsb-vibe-a-deadbeef\tvibe\t<no value>\tUp\nbsb-opencode-b-deadbeef\topencode\t<no value>\tUp")
+		t.Setenv("FAKE_LS_ROWS", "bsb-vibe-a-deadbeef\tvibe\t<no value>\trunning\tUp\nbsb-opencode-b-deadbeef\topencode\t<no value>\trunning\tUp")
 		resetCalls(t, log)
 		out, err := execRoot(t, "down", "deadbeef")
 		if got := exitCode(err); got != 2 {
@@ -936,7 +936,7 @@ exit 99
 		}
 	})
 	t.Run("down does not resolve an unlisted full name", func(t *testing.T) {
-		t.Setenv("FAKE_LS_ROWS", "bsb-other-other-e5f6a7b8\tother\t<no value>\tUp")
+		t.Setenv("FAKE_LS_ROWS", "bsb-other-other-e5f6a7b8\tother\t<no value>\trunning\tUp")
 		resetCalls(t, log)
 		out, err := execRoot(t, "down", name)
 		if got := exitCode(err); got != 2 {
@@ -954,7 +954,7 @@ exit 99
 		}
 	})
 	t.Run("enter loads resolved box and preserves marker", func(t *testing.T) {
-		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t"+metaJSON+"\tUp 2 hours")
+		t.Setenv("FAKE_LS_ROWS", name+"\t"+box+"\t"+metaJSON+"\trunning\tUp 2 hours")
 		t.Setenv("FAKE_META", metaJSON)
 		resetCalls(t, log)
 		_, err := execRoot(t, "enter", "a1b2c3d4")
@@ -999,8 +999,8 @@ fi
 exit 99
 `)
 	box := testBox(t)
-	rows := "bsb-" + box + "-a-1\t" + box + "\t<no value>\tUp\n" +
-		"bsb-" + box + "-b-2\t" + box + "\t<no value>\tUp"
+	rows := "bsb-" + box + "-a-1\t" + box + "\t<no value>\trunning\tUp\n" +
+		"bsb-" + box + "-b-2\t" + box + "\t<no value>\trunning\tUp"
 	t.Setenv("FAKE_NAMES", rows)
 
 	resetCalls(t, log)

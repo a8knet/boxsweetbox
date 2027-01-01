@@ -428,15 +428,15 @@ func runDownAll(r *runner, prog string) error {
 }
 
 // psMetaFormat is the shared podman ps format for container completion: name,
-// bsb.meta label JSON, status, TAB-separated. Status comes last and is
-// never empty, so the TrimSpace in podman.Query cannot eat a structural
-// tab; the meta JSON never contains raw tabs or newlines (json.Marshal
-// escapes them), so TAB-splitting is unambiguous.
-const psMetaFormat = "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}"
+// bsb.meta label JSON, structured state, raw status, TAB-separated. Status
+// comes last and is never empty, so the TrimSpace in podman.Query cannot eat
+// a structural tab; the meta JSON never contains raw tabs or newlines
+// (json.Marshal escapes them), so TAB-splitting is unambiguous.
+const psMetaFormat = "{{.Names}}\t{{.Label \"bsb.meta\"}}\t{{.State}}\t{{.Status}}"
 
 // psLsFormat adds the box label to psMetaFormat for both listing commands.
 // The extra interior column cannot be eaten by podman.Query's TrimSpace.
-const psLsFormat = "{{.Names}}\t{{.Label \"box\"}}\t{{.Label \"bsb.meta\"}}\t{{.Status}}"
+const psLsFormat = "{{.Names}}\t{{.Label \"box\"}}\t{{.Label \"bsb.meta\"}}\t{{.State}}\t{{.Status}}"
 
 // psRows splits TAB-separated podman ps output into rows of exactly fields
 // columns, skipping malformed lines. The format string's literal tabs
@@ -453,6 +453,13 @@ func psRows(out string, fields int) [][]string {
 	return rows
 }
 
+const (
+	statusRunning = "running"
+	statusStopped = "stopped"
+	statusPaused  = "paused"
+	statusUnknown = "unknown"
+)
+
 // lsRow is the documented data available to ls --format templates. Metadata
 // fields are zero when a container has no usable bsb.meta label.
 type lsRow struct {
@@ -460,6 +467,7 @@ type lsRow struct {
 	Name     string       `json:"name"`
 	Backend  string       `json:"backend"`
 	Status   string       `json:"status"`
+	Detail   string       `json:"detail,omitempty"`
 	Project  string       `json:"project,omitempty"`
 	Mounts   []meta.Mount `json:"mounts,omitempty"`
 	Packages []string     `json:"packages,omitempty"`
@@ -467,12 +475,29 @@ type lsRow struct {
 	hasMeta  bool
 }
 
+// normalizeStatus maps a backend's structured state to the shared ls status set.
+func normalizeStatus(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case statusRunning:
+		return statusRunning
+	case statusPaused:
+		return statusPaused
+	case "created", "exited", "dead", statusStopped:
+		return statusStopped
+	default:
+		return statusUnknown
+	}
+}
+
 // parseLsRows parses one podman container ls call in psLsFormat, preserving
 // output order and containers whose metadata is missing or malformed.
 func parseLsRows(out string) []lsRow {
 	var rows []lsRow
-	for _, fields := range psRows(out, 4) {
-		row := lsRow{Box: fields[1], Name: fields[0], Backend: string(backendPodman), Status: fields[3]}
+	for _, fields := range psRows(out, 5) {
+		row := lsRow{
+			Box: fields[1], Name: fields[0], Backend: string(backendPodman),
+			Status: normalizeStatus(fields[3]), Detail: fields[4],
+		}
 		if m, err := meta.Decode(fields[2]); err == nil {
 			row.Project = m.Project
 			row.Mounts = m.Mounts
@@ -495,6 +520,9 @@ func renderLs(out io.Writer, rows []lsRow) {
 		}
 		fmt.Fprintln(out, row.Name)
 		fmt.Fprintf(out, "  status: %s\n", row.Status)
+		if row.Detail != "" && row.Detail != row.Status {
+			fmt.Fprintf(out, "  detail: %s\n", row.Detail)
+		}
 		if !row.hasMeta {
 			fmt.Fprintln(out, "  (no usable meta label)")
 			continue

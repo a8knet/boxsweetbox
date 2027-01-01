@@ -247,9 +247,9 @@ func microvmRows(launcher *microvm.Launcher, box string) ([]lsRow, error) {
 		if box != "" && instance.Box != box {
 			continue
 		}
-		status := "stopped"
+		status := statusStopped
 		if launcher.Running(instance) {
-			status = "running"
+			status = statusRunning
 		}
 		rows = append(rows, lsRow{
 			Box:      instance.Box,
