@@ -254,6 +254,7 @@ func microvmRows(launcher *microvm.Launcher, box string) ([]lsRow, error) {
 		rows = append(rows, lsRow{
 			Box:      instance.Box,
 			Name:     instance.Name,
+			Backend:  string(backendMicrovm),
 			Status:   status,
 			Project:  instance.Project,
 			Mounts:   instance.Meta.Mounts,

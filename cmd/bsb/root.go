@@ -500,7 +500,7 @@ func newExecCmd(opts *cliOptions) *cobra.Command {
 }
 
 const lsFormatHelp = "With --format, evaluate a Go template once per container. Fields: " +
-	".Box, .Name, .Status, .Project, .Mounts (each with .Src and .Mode), .Packages, and .Revision. " +
+	".Box, .Name, .Backend, .Status, .Project, .Mounts (each with .Src and .Mode), .Packages, and .Revision. " +
 	"Containers without usable metadata have empty metadata fields. A newline is added when the " +
 	"template does not end with one. The json function emits one JSON object per container " +
 	"(JSON Lines), as in --format '{{json .}}'."

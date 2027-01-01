@@ -458,6 +458,7 @@ func psRows(out string, fields int) [][]string {
 type lsRow struct {
 	Box      string       `json:"box"`
 	Name     string       `json:"name"`
+	Backend  string       `json:"backend"`
 	Status   string       `json:"status"`
 	Project  string       `json:"project,omitempty"`
 	Mounts   []meta.Mount `json:"mounts,omitempty"`
@@ -471,7 +472,7 @@ type lsRow struct {
 func parseLsRows(out string) []lsRow {
 	var rows []lsRow
 	for _, fields := range psRows(out, 4) {
-		row := lsRow{Box: fields[1], Name: fields[0], Status: fields[3]}
+		row := lsRow{Box: fields[1], Name: fields[0], Backend: string(backendPodman), Status: fields[3]}
 		if m, err := meta.Decode(fields[2]); err == nil {
 			row.Project = m.Project
 			row.Mounts = m.Mounts

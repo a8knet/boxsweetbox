@@ -420,7 +420,7 @@ func TestHelp(t *testing.T) {
 	}
 	normalized = strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
-		"ls [box|all]", "--format", ".Box", ".Mounts", "{{json .}}", "JSON Lines",
+		"ls [box|all]", "--format", ".Box", ".Backend", ".Mounts", "{{json .}}", "JSON Lines",
 		"compact box-and-name lines by default", "detailed blocks", "With all",
 	} {
 		if !strings.Contains(normalized, want) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -308,6 +309,41 @@ func TestRunAutoLsListsMicrovmWhenPodmanFails(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "listing microvm instances only") {
 		t.Fatalf("listing warning = %q", errOut.String())
+	}
+}
+
+func TestRunAutoLsJSONIncludesBothBackends(t *testing.T) {
+	name := "bsb-demo-work-deadbeef"
+	createCLIMicrovmInstance(t, name)
+	box := testBox(t)
+	podmanName := "bsb-" + box + "-proj-a1b2c3d4"
+	installFakePodman(t, `if [ "$1" = container ] && [ "$2" = ls ]; then
+  printf '%s\n' "$FAKE_LS_ROWS"
+  exit 0
+fi
+exit 99
+`)
+	t.Setenv("FAKE_LS_ROWS", podmanName+"\t"+box+"\t<no value>\tUp")
+	cmd := newRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := runAutoLs(cmd, &cliOptions{}, "", "{{json .}}", true); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("JSON lines = %d, want 2: %q", len(lines), out.String())
+	}
+	for i, want := range []string{"podman", "microvm"} {
+		var row struct {
+			Backend string `json:"backend"`
+		}
+		if err := json.Unmarshal([]byte(lines[i]), &row); err != nil {
+			t.Fatal(err)
+		}
+		if row.Backend != want {
+			t.Errorf("row %d backend = %q, want %q: %s", i, row.Backend, want, lines[i])
+		}
 	}
 }
 

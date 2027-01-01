@@ -1585,6 +1585,7 @@ func TestParseLsRows(t *testing.T) {
 		{
 			Box:      "vibe",
 			Name:     "bsb-vibe-proj-a1b2c3d4",
+			Backend:  "podman",
 			Status:   "Up 2 hours",
 			Project:  "/home/u/proj",
 			Mounts:   []meta.Mount{{Src: "/home/u/proj", Mode: "rw"}},
@@ -1593,9 +1594,10 @@ func TestParseLsRows(t *testing.T) {
 			hasMeta:  true,
 		},
 		{
-			Box:    "opencode",
-			Name:   "bsb-opencode-old-c0ffee00",
-			Status: "Exited (0) 3 days ago",
+			Box:     "opencode",
+			Name:    "bsb-opencode-old-c0ffee00",
+			Backend: "podman",
+			Status:  "Exited (0) 3 days ago",
 		},
 	}
 	if rows := parseLsRows(out); !reflect.DeepEqual(rows, want) {
@@ -1604,7 +1606,7 @@ func TestParseLsRows(t *testing.T) {
 
 	// An empty label value still yields the row: the literal tabs are
 	// interior (status last), so TrimSpace in podman.Query cannot eat them.
-	want = []lsRow{{Box: "vibe", Name: "bsb-vibe-empty-deadbeef", Status: "Created"}}
+	want = []lsRow{{Box: "vibe", Name: "bsb-vibe-empty-deadbeef", Backend: "podman", Status: "Created"}}
 	if rows := parseLsRows("bsb-vibe-empty-deadbeef\tvibe\t\tCreated\n"); !reflect.DeepEqual(rows, want) {
 		t.Errorf("empty label: rows=%+v, want %+v", rows, want)
 	}
@@ -1692,11 +1694,11 @@ func TestParseLsFormat(t *testing.T) {
 func TestRenderLsFormat(t *testing.T) {
 	rows := []lsRow{
 		{
-			Box: "vibe", Name: "one", Status: "Up", Project: "/p",
+			Box: "vibe", Name: "one", Backend: "podman", Status: "Up", Project: "/p",
 			Mounts:   []meta.Mount{{Src: "/p", Mode: "rw"}, {Src: "/shared", Mode: "ro"}},
 			Packages: []string{"curl", "jq"}, Revision: "abc123", hasMeta: true,
 		},
-		{Box: "opencode", Name: "two", Status: "Exited"},
+		{Box: "opencode", Name: "two", Backend: "microvm", Status: "Exited"},
 	}
 	cases := []struct {
 		name    string
@@ -1706,6 +1708,7 @@ func TestRenderLsFormat(t *testing.T) {
 	}{
 		{name: "quiet names", format: "{{.Name}}", want: "one\ntwo\n"},
 		{name: "metadata fields", format: "{{.Box}}={{.Project}}", want: "vibe=/p\nopencode=\n"},
+		{name: "backend field", format: "{{.Backend}}", want: "podman\nmicrovm\n"},
 		{
 			name:   "mount range",
 			format: "{{range .Mounts}}{{.Src}} ({{.Mode}});{{end}}",
@@ -1714,10 +1717,10 @@ func TestRenderLsFormat(t *testing.T) {
 		{
 			name:   "json lines",
 			format: "{{json .}}",
-			want: "{\"box\":\"vibe\",\"name\":\"one\",\"status\":\"Up\",\"project\":\"/p\"," +
+			want: "{\"box\":\"vibe\",\"name\":\"one\",\"backend\":\"podman\",\"status\":\"Up\",\"project\":\"/p\"," +
 				"\"mounts\":[{\"src\":\"/p\",\"mode\":\"rw\"},{\"src\":\"/shared\",\"mode\":\"ro\"}]," +
 				"\"packages\":[\"curl\",\"jq\"],\"revision\":\"abc123\"}\n" +
-				"{\"box\":\"opencode\",\"name\":\"two\",\"status\":\"Exited\"}\n",
+				"{\"box\":\"opencode\",\"name\":\"two\",\"backend\":\"microvm\",\"status\":\"Exited\"}\n",
 		},
 		{name: "existing trailing newline", format: "{{.Name}}{{\"\\n\"}}", want: "one\ntwo\n"},
 		{name: "unknown field", format: "{{.Missing}}", wantErr: "Missing"},
